@@ -803,6 +803,47 @@ def test_bridge_control_is_proxied_without_exposing_bridge_token(tmp_path, monke
     assert seen[2][2]["json"] == {"provider": "codex"}
 
 
+@pytest.mark.parametrize("bridge_state, shown", [
+    ("awaiting_user", "awaiting_user"),
+    ("starting", "starting"),
+    ("authenticated", "login_expired"),
+])
+def test_an_expired_login_does_not_hide_a_sign_in_in_progress(tmp_path, monkeypatch, bridge_state, shown):
+    from meeting_notes.server import ai_health
+
+    monkeypatch.setenv("MEETING_NOTES_TOKEN", "server-secret")
+    monkeypatch.setenv("MEETING_NOTES_BRIDGE_CONTROL_URL", "http://bridge:8765")
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"provider": "claude", "state": bridge_state, "authenticated": bridge_state == "authenticated",
+                    "login_url": "https://claude.com/cai/oauth/authorize?x=1", "finished_at": None}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr("meeting_notes.server.app.httpx.AsyncClient", FakeAsyncClient)
+    root = tmp_path / "data"
+    root.mkdir()
+    settings_mod.save_settings(root, settings_mod.Settings(model="base.en", ai_provider="claude"))
+    ai_health.mark_expired(root, "claude", "OAuth session expired")
+    client = TestClient(make_app(tmp_path))
+    status = client.get("/v1/bridge/control/status", headers={"Authorization": "Bearer server-secret"}).json()
+    assert status["state"] == shown
+
+
 def test_ai_model_discovery_validates_provider_and_ollama_url(tmp_path, monkeypatch):
     monkeypatch.setenv("MEETING_NOTES_TOKEN", "server-secret")
     client = TestClient(make_app(tmp_path))

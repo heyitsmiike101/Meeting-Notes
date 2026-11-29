@@ -90,7 +90,9 @@ def install_ai(app: FastAPI, *, store, login_checker) -> None:
             "GET", f"/v1/bridge/control/status?provider={provider}"
         )
         login = await run_in_threadpool(ai_health.state, store.root, provider)
-        if login["expired"] and isinstance(status, dict):
+        # A sign-in in progress must reach Settings as is: the Claude code box shows only while "awaiting_user".
+        signing_in = isinstance(status, dict) and status.get("state") in ("starting", "awaiting_user")
+        if login["expired"] and isinstance(status, dict) and not signing_in:
             finished = status.get("finished_at")
             if status.get("authenticated") and isinstance(finished, (int, float)) and finished > (login["since"] or 0):
                 # A login finished in Settings after the failure: try it for real before releasing the queue.
