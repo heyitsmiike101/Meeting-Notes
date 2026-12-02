@@ -802,6 +802,7 @@ def render_settings_page(
   <section class="sect" data-page="ingestion" data-group="notes" aria-labelledby="settings-ai-heading">
     <h2 id="settings-ai-heading">Meeting notes AI</h2>
     <div class="sect-body">
+    <p class="error-text" id="ai-error" role="alert" style="display:none"></p>
     <label class="field">
       <span class="name">Provider</span>
       <select name="ai_provider" id="ai-provider">{ai_options}</select>
@@ -852,6 +853,14 @@ def render_settings_page(
           <input type="text" id="claude-login-code-input" autocomplete="off">
         </label>
         <p><button type="button" class="btn secondary" id="claude-code-submit">Submit code</button></p>
+      </div>
+      <div id="claude-token-box">
+        <label class="field" id="claude-token-field">
+          <span class="name">Claude token</span>
+          <input type="password" id="claude-token-input" autocomplete="off" spellcheck="false">
+        </label>
+        <p class="help" id="claude-token-help">Run <code>claude setup-token</code> on a computer signed in to Claude and paste the token here. Lasts about a year.</p>
+        <p class="inline-actions"><button type="button" class="btn secondary" id="claude-token-save">Save</button><button type="button" class="btn danger" id="claude-token-remove" style="display:none">Remove</button></p>
       </div>
       <label class="field">
         <span class="name">Claude model</span>
@@ -1009,6 +1018,24 @@ document.getElementById("reindex-btn").addEventListener("click", function () {{
     .then(function (data) {{ status.textContent = "Indexed " + data.reindexed + " session(s)."; }})
     .catch(function () {{ status.textContent = "Rebuild failed."; }});
 }});
+function aiShowError(message) {{
+  var box = document.getElementById("ai-error");
+  box.textContent = message || "";
+  box.style.display = message ? "" : "none";
+}}
+function aiApi(method, url, body) {{
+  var options = {{method: method, credentials: "same-origin"}};
+  if (body) {{ options.headers = {{"Content-Type": "application/json"}}; options.body = JSON.stringify(body); }}
+  return fetch(url, options).then(function(r) {{
+    return r.json().catch(function() {{ return {{}}; }}).then(function(d) {{
+      if (!r.ok) {{
+        if (r.status === 401 || r.status === 403) throw new Error("Your sign-in has expired. Reload the page and sign in again.");
+        throw new Error((d && typeof d.detail === "string" && d.detail) || "Something went wrong (HTTP " + r.status + ").");
+      }}
+      return d;
+    }});
+  }}, function() {{ throw new Error("Could not reach the server. Check your connection and try again."); }});
+}}
 function updateAiFields() {{
   var provider = document.getElementById("ai-provider").value;
   document.getElementById("ollama-settings").style.display = provider === "ollama" ? "block" : "none";
@@ -1049,13 +1076,14 @@ document.getElementById("ai-login-check-now").addEventListener("click", function
   var button = this, status = document.getElementById("ai-login-check-status");
   button.disabled = true;
   status.textContent = "Checking… (this can take up to a minute)";
-  fetch("/v1/ai/login/check", {{method:"POST",credentials:"same-origin"}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Check failed"); return d; }}); }}).then(function(data) {{
+  aiShowError("");
+  aiApi("POST", "/v1/ai/login/check").then(function(data) {{
     renderLoginCheck(data);
     if (data.answer === "unavailable") status.textContent = "The AI bridge did not answer, so the login could not be checked.";
     var provider = document.getElementById("ai-provider").value;
     if (provider === "codex") refreshCodexStatus();
     if (provider === "claude") refreshClaudeStatus();
-  }}).catch(function(e) {{ status.textContent = e.message; }}).finally(function() {{ button.disabled = false; }});
+  }}).catch(function(e) {{ status.textContent = "Not checked."; aiShowError(e.message); }}).finally(function() {{ button.disabled = false; }});
 }});
 var modelLoads = {{codex:false, ollama:false, claude:false}}, codexModelsLoaded = false, claudeModelsLoaded = false;
 function loadProviderModels(provider) {{
@@ -1110,23 +1138,35 @@ function renderCodexStatus(data) {{
 }}
 function refreshCodexStatus() {{
   if (document.getElementById("ai-provider").value !== "codex") return;
-  fetch("/v1/bridge/control/status", {{credentials:"same-origin"}}).then(function(r) {{ if(!r.ok) throw new Error("Bridge unavailable"); return r.json(); }}).then(renderCodexStatus).catch(function(e) {{ document.getElementById("codex-auth-status").textContent = e.message; }});
+  aiApi("GET", "/v1/bridge/control/status?provider=codex").then(renderCodexStatus).catch(function(e) {{ document.getElementById("codex-auth-status").textContent = "Bridge unavailable"; aiShowError(e.message); }});
 }}
 document.getElementById("codex-connect").addEventListener("click", function() {{
   document.getElementById("codex-auth-status").textContent = "Starting secure device sign-in…";
-  fetch("/v1/bridge/control/login", {{method:"POST",credentials:"same-origin"}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Unable to start login"); return d; }}); }}).then(function(data) {{ renderCodexStatus(data); if(!codexPoll) codexPoll=setInterval(refreshCodexStatus,1500); }}).catch(function(e) {{ document.getElementById("codex-auth-status").textContent=e.message; }});
+  aiShowError("");
+  aiApi("POST", "/v1/bridge/control/login", {{provider: "codex"}}).then(function(data) {{ renderCodexStatus(data); if(!codexPoll) codexPoll=setInterval(refreshCodexStatus,1500); }}).catch(function(e) {{ document.getElementById("codex-auth-status").textContent = "Not connected"; aiShowError(e.message); }});
 }});
 document.getElementById("codex-disconnect").addEventListener("click", function() {{
-  fetch("/v1/bridge/control/logout", {{method:"POST",credentials:"same-origin"}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Unable to disconnect"); return d; }}); }}).then(renderCodexStatus).catch(function(e) {{ document.getElementById("codex-auth-status").textContent=e.message; }});
+  aiShowError("");
+  aiApi("POST", "/v1/bridge/control/logout", {{provider: "codex"}}).then(renderCodexStatus).catch(function(e) {{ aiShowError(e.message); }});
 }});
 var claudePoll = null, claudeWasConnected = false;
 function renderClaudeStatus(data) {{
   var state = data.state || "unavailable", connected = !!data.authenticated;
   if (!connected && claudeWasConnected) claudeModelsLoaded = false;
   claudeWasConnected = connected;
-  document.getElementById("claude-auth-status").textContent = connected ? "Connected to Claude" : state.replace(/_/g, " ");
-  document.getElementById("claude-connect").style.display = connected ? "none" : "";
-  document.getElementById("claude-disconnect").style.display = connected ? "" : "none";
+  var viaToken = !!data.token_auth, fromEnv = viaToken && data.token_source === "environment", fromApp = viaToken && !fromEnv;
+  var where = fromEnv ? "from the server environment" : "saved in the app";
+  document.getElementById("claude-auth-status").textContent = viaToken
+    ? (connected ? "Connected with a token " + where : "Claude rejected the token " + where + "." + (fromEnv ? " Put a new one in docker/.env and recreate the bridge." : " Paste a new one, or remove it."))
+    : (connected ? "Connected to Claude" : state.replace(/_/g, " "));
+  document.getElementById("claude-token-box").style.display = fromEnv ? "none" : "";
+  var entering = !viaToken || !connected;
+  document.getElementById("claude-token-field").style.display = entering ? "" : "none";
+  document.getElementById("claude-token-help").style.display = entering ? "" : "none";
+  document.getElementById("claude-token-save").style.display = entering ? "" : "none";
+  document.getElementById("claude-token-remove").style.display = fromApp ? "" : "none";
+  document.getElementById("claude-connect").style.display = (connected || viaToken) ? "none" : "";
+  document.getElementById("claude-disconnect").style.display = (connected && !viaToken) ? "" : "none";
   var url = String(data.login_url || "");
   var panel = document.getElementById("claude-login-panel");
   panel.style.display = (!connected && url && state === "awaiting_user") ? "block" : "none";
@@ -1138,19 +1178,39 @@ function renderClaudeStatus(data) {{
 }}
 function refreshClaudeStatus() {{
   if (document.getElementById("ai-provider").value !== "claude") return;
-  fetch("/v1/bridge/control/status", {{credentials:"same-origin"}}).then(function(r) {{ if(!r.ok) throw new Error("Bridge unavailable"); return r.json(); }}).then(renderClaudeStatus).catch(function(e) {{ document.getElementById("claude-auth-status").textContent = e.message; }});
+  aiApi("GET", "/v1/bridge/control/status?provider=claude").then(renderClaudeStatus).catch(function(e) {{ document.getElementById("claude-auth-status").textContent = "Bridge unavailable"; aiShowError(e.message); }});
 }}
 document.getElementById("claude-connect").addEventListener("click", function() {{
   document.getElementById("claude-auth-status").textContent = "Starting sign-in…";
-  fetch("/v1/bridge/control/login", {{method:"POST",credentials:"same-origin"}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Unable to start login"); return d; }}); }}).then(function(data) {{ renderClaudeStatus(data); if(!claudePoll) claudePoll=setInterval(refreshClaudeStatus,1500); }}).catch(function(e) {{ document.getElementById("claude-auth-status").textContent=e.message; }});
+  aiShowError("");
+  aiApi("POST", "/v1/bridge/control/login", {{provider: "claude"}}).then(function(data) {{ renderClaudeStatus(data); if(!claudePoll) claudePoll=setInterval(refreshClaudeStatus,1500); }}).catch(function(e) {{ document.getElementById("claude-auth-status").textContent = "Not connected"; aiShowError(e.message); }});
 }});
 document.getElementById("claude-disconnect").addEventListener("click", function() {{
-  fetch("/v1/bridge/control/logout", {{method:"POST",credentials:"same-origin"}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Unable to disconnect"); return d; }}); }}).then(renderClaudeStatus).catch(function(e) {{ document.getElementById("claude-auth-status").textContent=e.message; }});
+  aiShowError("");
+  aiApi("POST", "/v1/bridge/control/logout", {{provider: "claude"}}).then(renderClaudeStatus).catch(function(e) {{ aiShowError(e.message); }});
 }});
 document.getElementById("claude-code-submit").addEventListener("click", function() {{
   var input = document.getElementById("claude-login-code-input"), code = input.value;
   document.getElementById("claude-auth-status").textContent = "Submitting code…";
-  fetch("/v1/bridge/control/login/code", {{method:"POST",credentials:"same-origin",headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{code:code}})}}).then(function(r) {{ return r.json().then(function(d) {{ if(!r.ok) throw new Error(d.detail||"Unable to submit code"); return d; }}); }}).then(function(data) {{ input.value = ""; renderClaudeStatus(data); }}).catch(function(e) {{ document.getElementById("claude-auth-status").textContent=e.message; }});
+  aiShowError("");
+  aiApi("POST", "/v1/bridge/control/login/code", {{provider: "claude", code: code}}).then(function(data) {{ input.value = ""; renderClaudeStatus(data); }}).catch(function(e) {{ document.getElementById("claude-auth-status").textContent = "Not connected"; aiShowError(e.message); }});
+}});
+document.getElementById("claude-token-save").addEventListener("click", function() {{
+  var button = this, input = document.getElementById("claude-token-input"), status = document.getElementById("claude-auth-status");
+  aiShowError("");
+  button.disabled = true;
+  status.textContent = "Saving and checking the token… (this can take up to a minute)";
+  aiApi("POST", "/v1/ai/claude-token", {{provider: "claude", token: input.value}}).then(function(data) {{
+    input.value = "";
+    if (data.answer === "login_failed") aiShowError("Claude rejected this token. Check that you pasted all of it, or run claude setup-token again.");
+    else if (data.answer !== "ok") aiShowError("The token is saved, but Claude could not be reached to check it. Try Check now in a moment.");
+    renderLoginCheck(data);
+    refreshClaudeStatus();
+  }}).catch(function(e) {{ status.textContent = "Not connected"; aiShowError(e.message); }}).finally(function() {{ button.disabled = false; }});
+}});
+document.getElementById("claude-token-remove").addEventListener("click", function() {{
+  aiShowError("");
+  aiApi("DELETE", "/v1/ai/claude-token").then(function() {{ refreshClaudeStatus(); refreshLoginCheck(); }}).catch(function(e) {{ aiShowError(e.message); }});
 }});
 document.getElementById("ollama-model-refresh").addEventListener("click", function() {{ loadProviderModels("ollama"); }});
 document.getElementById("ai-provider").addEventListener("change", updateAiFields);

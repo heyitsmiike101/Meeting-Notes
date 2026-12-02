@@ -80,6 +80,8 @@ services:
       - MEETING_NOTES_TOKEN=${MEETING_NOTES_TOKEN:-}
       - CODEX_HOME=/codex
       - CLAUDE_CONFIG_DIR=/claude
+      # Optional unattended Claude login (`claude setup-token`); replaces the expiring browser login.
+      - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}
       - DISABLE_AUTOUPDATER=1
       - MEETING_NOTES_BRIDGE_CONTROL_HOST=0.0.0.0
       - MEETING_NOTES_BRIDGE_CONTROL_PORT=8765

@@ -228,3 +228,71 @@ def test_poll_without_new_fields_leaves_them_none(tmp_path):
     assert state["transcription_stage"] is None
     assert state["transcribe_percent"] is None and state["speakers_percent"] is None
     assert state["transcription_percent"] == 40.0
+
+
+class _StatusServer(FakeServer):
+    """A FakeServer that also answers ``/v1/recordings/status`` for the meeting."""
+
+    def __init__(self, job_script, server_state):
+        super().__init__(job_script)
+        self.server_state = server_state
+
+    def recordings_status(self, session_ids):
+        return {sid: dict(self.server_state) for sid in session_ids}
+
+
+def _worker_with(tmp_path, server_state):
+    session_dir = _make_session_dir(tmp_path, "webinar")
+    queue = SessionQueue(tmp_path / ".upload-queue")
+    entry_id = queue.enqueue(session_dir)
+    server = _StatusServer([_status_error(404)], server_state)
+    worker = UploadWorker(queue, "http://unused", client_factory=server, poll_interval=0.001, max_poll_delay=0.002)
+    return session_dir, queue, entry_id, server, worker
+
+
+def test_job_404_and_meeting_in_server_trash_finishes_quietly(tmp_path):
+    session_dir, queue, entry_id, server, worker = _worker_with(
+        tmp_path, {"on_server": False, "has_copy": False, "in_trash": True}
+    )
+    worker.run_once()
+    assert queue.read_state(entry_id) is None  # finished, not failed
+    assert server.finalized == ["webinar"]  # never re-finalized into the trash
+
+
+def test_failed_deleted_entry_with_local_copy_removed_clears_on_retry(tmp_path):
+    # Mike's stuck entry: finalized, local copy already removed, marked failed with the old error.
+    session_dir, queue, entry_id, server, worker = _worker_with(
+        tmp_path, {"on_server": False, "has_copy": False, "in_trash": True}
+    )
+    queue.update_progress(entry_id, finalized=True, job_id="job-9", local_deleted=True, upload_state="complete")
+    queue.mark_attempt_failed(entry_id, "Transcription failed on the server: gone", next_attempt_at=None, terminal=True)
+    import shutil
+    shutil.rmtree(session_dir)
+    queue.retry_all_now()
+    worker.run_once()
+    assert queue.read_state(entry_id) is None
+    assert server.finalized == []
+
+
+def test_job_404_and_session_still_on_server_without_local_copy_still_fails(tmp_path):
+    session_dir, queue, entry_id, server, worker = _worker_with(
+        tmp_path, {"on_server": True, "has_copy": True, "in_trash": False}
+    )
+    queue.update_progress(entry_id, finalized=True, job_id="job-9", local_deleted=True, upload_state="complete")
+    import shutil
+    shutil.rmtree(session_dir)
+    worker.run_once()
+    state = queue.read_state(entry_id)
+    assert state["status"] == "failed"
+    assert "no longer has job" in state["last_error"]
+
+
+def test_job_404_and_purged_session_with_local_copy_is_refinalized(tmp_path):
+    # Not in the trash and gone, but the recording is still here: could be lost server data, so re-send it.
+    session_dir, queue, entry_id, server, worker = _worker_with(
+        tmp_path, {"on_server": False, "has_copy": False, "in_trash": False}
+    )
+    server.job_script = [_status_error(404), DONE]
+    worker.run_once()
+    assert server.finalized == ["webinar", "webinar"]
+    assert queue.read_state(entry_id) is None

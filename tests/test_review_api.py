@@ -286,3 +286,22 @@ def test_finalize_cannot_overwrite_a_renamed_legacy_session(tmp_path, monkeypatc
     )
     assert response.status_code == 200
     assert app.state.store.read_session_meta("session-1")["name"] == "User rename"
+
+
+def test_heartbeat_route_refreshes_only_the_claiming_workers_running_review(tmp_path, monkeypatch):
+    app = _app(tmp_path, monkeypatch)
+    client = TestClient(app)
+    review = client.post("/v1/sessions/session-1/review", headers=_headers()).json()
+    rid = review["review_id"]
+    url = f"/v1/bridge/review/{rid}/heartbeat"
+    assert client.post(url, headers=_headers(), json={"worker_id": "w1"}).status_code == 409  # still queued
+    assert client.get("/v1/bridge/review/claim?worker_id=w1", headers=_headers()).status_code == 200
+    before = app.state.store.read_review(rid)["claimed_at"]
+    ok = client.post(url, headers=_headers(), json={"worker_id": "w1"})
+    assert ok.status_code == 200 and app.state.store.read_review(rid)["claimed_at"] >= before
+    assert client.post(url, headers=_headers(), json={"worker_id": "other"}).status_code == 409
+    assert client.post(url, headers=_headers(), json={}).status_code == 400
+    assert client.post(url, headers=_headers(), json={"worker_id": "w1", "kind": "bogus"}).status_code == 400
+    assert client.post(url, json={"worker_id": "w1"}).status_code in (401, 403)
+    client.post(f"/v1/bridge/review/{rid}/complete", headers=_headers(), json={"notes": _notes()})
+    assert client.post(url, headers=_headers(), json={"worker_id": "w1"}).status_code == 409  # done

@@ -719,3 +719,15 @@ def test_icons_for_split_and_merge_exist_in_both_icon_tables():
     js = (web._STATIC_DIR / "icons.js").read_text(encoding="utf-8")
     for name in ("split", "merge"):
         assert name in web._ICON_PATHS and f'"{name}":' in js
+
+
+def test_heartbeat_keeps_a_split_job_running_for_its_worker_only(client, store):
+    long_meeting(store)
+    set_ai(store, "ollama")
+    job_id = client.post("/v1/sessions/long/split-suggestions/ai", headers=HDR).json()["job_id"]
+    url = f"/v1/bridge/review/{job_id}/heartbeat"
+    body = {"worker_id": "w", "kind": "split_suggestions"}
+    assert client.post(url, headers=HDR, json=body).status_code == 409  # queued
+    assert client.get("/v1/bridge/review/claim?worker_id=w&kinds=split_suggestions", headers=HDR).json()["id"] == job_id
+    assert client.post(url, headers=HDR, json=body).status_code == 200
+    assert client.post(url, headers=HDR, json={**body, "worker_id": "x"}).status_code == 409

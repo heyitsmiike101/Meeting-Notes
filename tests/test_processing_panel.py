@@ -9,6 +9,7 @@ import pytest
 
 pytest.importorskip("PySide6", reason="PySide6 not installed")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from meeting_notes.client.ui.processing_panel import describe_entry  # noqa: E402
@@ -280,3 +281,16 @@ def test_failed_transcription_still_shows_its_error(window, tmp_path):
     assert panel.badges[0].text() == "Needs attention"
     assert panel.retry_buttons
     assert "Failed:" in panel.checklist_rows[1][2].text()
+
+
+def test_failed_entry_error_has_full_text_tooltip(window, tmp_path):
+    long_error = "Transcription failed on the server: the server no longer has job 848e20bf & the <local> recording was removed " + "x" * 80
+    d = make_session(tmp_path, "tip", "Tip call")
+    window.entries = [entry(d, status="failed", upload_state="complete", transcription_state="error", last_error=long_error)]
+    panel = refresh(window)
+    detail = next(t for _d, _n, t in panel.checklist_rows if t.text().startswith("Failed:"))
+    for widget in (detail, panel.badges[0]):
+        tip = widget.toolTip()
+        assert "white-space:pre-wrap" in tip
+        assert "848e20bf &amp; the &lt;local&gt; recording" in tip and "x" * 80 in tip
+    assert detail.textInteractionFlags() & Qt.TextSelectableByMouse

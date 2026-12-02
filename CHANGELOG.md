@@ -4,6 +4,17 @@ Notable changes per release, newest first. Versions are the packaged client and
 server version (`meeting_notes/__init__.py`). Earlier history is in git.
 
 ## Unreleased
+
+## 0.9.1-beta.5 (dev pre-release)
+- Client: **a meeting you delete on the server no longer shows as a failed transcription.** When the server has no
+  job for an upload and says the meeting is in Recently deleted (or purged, with no local copy left), the queue entry
+  finishes quietly instead of raising "the server no longer has job ..."; an entry already stuck that way clears on the
+  next retry pass. A missing job for a meeting that still exists behaves as before.
+- Server: **local AI (Ollama) notes now run as a staged small-context pipeline**: the transcript is read in small chunks, one pass merges them, then each part of the notes is written by its own call (`docs/local-ai-notes-design.md`). The AI worker sends a heartbeat (`POST /v1/bridge/review/{id}/heartbeat`) so long local runs are no longer requeued after 15 minutes. Claude stays the default.
+- Client: **hover an error in the Processing panel to read all of it** (word-wrapped), and select the text to copy it.
+- Server: **Claude notes can use a long-lived token instead of a browser login that expires.** Set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `docker/.env`; the bridge passes it to the Claude CLI, Settings > AI shows "Connected with a token" instead of a sign-in button, and held meetings continue once the next login check passes. See `docker/.env.example`.
+- Server: **Settings > AI > Claude token: paste a `claude setup-token` token right in the page** (Save / Remove) instead of editing `docker/.env`. It is stored on the bridge's Claude volume (`/claude/oauth-token`, private to the bridge), checked with a real request straight away (a rejected token is reported), and never shown or logged again; the environment variable still works and wins if both are set. Remove returns to the browser sign-in.
+- Server: **Connect / Disconnect / Submit code in Settings > AI now use the provider picked in the page**, saving that choice first, instead of failing with a 409 while the old provider was still saved. Every AI action on the page (connect, code, disconnect, Check now, token) now shows the server's refusal message inline instead of failing silently.
 - Server: **agent keys can have a new `control` scope (off by default) to start and stop a recording.** New agent
   routes `GET /api/v1/recorders` (read: id, device, status, meeting name) and `POST /api/v1/recorders/{id}/commands`
   (control: only `start` with an optional name, and `stop`; anything else is a 400). Settings > AI access has an

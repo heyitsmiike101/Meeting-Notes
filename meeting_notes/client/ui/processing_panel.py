@@ -11,6 +11,7 @@ Colours come from the theme tokens at paint time, so a theme change only needs a
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import time
@@ -47,6 +48,11 @@ _DOT_TOKEN = {
 
 
 # -- pure description of a queue entry -------------------------------------------
+
+
+def full_text_tip(text: str) -> str:
+    """A word-wrapped tooltip for text that is shown cut short (Qt wraps rich-text tooltips)."""
+    return f"<p style='white-space:pre-wrap'>{html.escape(str(text))}</p>"
 
 
 def _pct(value) -> int:
@@ -162,6 +168,7 @@ def describe_entry(entry: dict, now: float, short_error: Callable[[str], str]) -
         "percent": percent,
         "failed": failed,
         "error": error,
+        "full_error": str(entry.get("last_error") or ""),
         "spoken": spoken + (f": {error}" if error and (failed or tone == "warn") else ""),
         "steps": steps,
     }
@@ -450,6 +457,8 @@ class ProcessingPanel(QFrame):
         badge = _label(info["badge"], "processBadge", info["tone"])
         badge.setAccessibleName(f"{name}: {info['spoken']}")
         self.badges.append(badge)
+        if info["full_error"]:
+            badge.setToolTip(full_text_tip(info["full_error"]))
         line.addWidget(badge)
         if info["failed"]:
             button = QPushButton("Retry")
@@ -466,11 +475,20 @@ class ProcessingPanel(QFrame):
             self.bars.append(bar)
             box.addWidget(bar)
         if info["error"] and not with_checklist:
-            box.addWidget(_label(info["error"], "subtle"))
+            err = _label(info["error"], "subtle")
+            self._show_full_error(err, info["full_error"])
+            box.addWidget(err)
         if with_checklist and self.details_open:
             box.addLayout(self._build_checklist(info))
         self.rows.append(row)
         return row
+
+    @staticmethod
+    def _show_full_error(label: QLabel, full: str) -> None:
+        """The whole error on hover (word-wrapped) and selectable, since the label itself is cut short."""
+        if full:
+            label.setToolTip(full_text_tip(full))
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
     def _build_checklist(self, info: dict) -> QVBoxLayout:
         col = QVBoxLayout()
@@ -486,6 +504,8 @@ class ProcessingPanel(QFrame):
             text.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             text.setMinimumWidth(20)
+            if tone in ("error", "warn"):
+                self._show_full_error(text, info["full_error"])
             line.addWidget(dot, 0, Qt.AlignVCenter)
             line.addWidget(name)
             line.addStretch(1)

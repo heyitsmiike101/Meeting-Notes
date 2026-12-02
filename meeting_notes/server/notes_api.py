@@ -460,7 +460,7 @@ def install_notes(
         if intro_names is not None:
             await run_in_threadpool(intro_names.release_notes, "intro_names" not in wanted)
         if "split_suggestions" in wanted:
-            split_job = await run_in_threadpool(split_ai.claim_next)
+            split_job = await run_in_threadpool(split_ai.claim_next, worker_id)
             if split_job is not None:
                 job_id = str(split_job["job_id"])
                 return {
@@ -473,7 +473,7 @@ def install_notes(
                     "provider": provider,
                 }
         if "intro_names" in wanted and intro_names is not None:
-            intro_job = await run_in_threadpool(intro_names.claim_next)
+            intro_job = await run_in_threadpool(intro_names.claim_next, worker_id)
             if intro_job is not None:
                 job_id = str(intro_job["job_id"])
                 return {
@@ -485,7 +485,7 @@ def install_notes(
                     "workflow_url": "/v1/bridge/intro-names/workflow.md",
                     "provider": provider,
                 }
-        review = await run_in_threadpool(store.claim_next_review)
+        review = await run_in_threadpool(store.claim_next_review, worker_id=worker_id)
         if review is None:
             return Response(status_code=204)
         review_id = str(review["review_id"])
@@ -536,6 +536,27 @@ def install_notes(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await run_in_threadpool(_ai_login_works)
         return done
+
+    @app.post("/v1/bridge/review/{job_id}/heartbeat")
+    async def heartbeat_api(job_id: str, body: dict, _auth: None = Depends(auth.require_token)):
+        """The bridge says a long job is still being worked on (a local model can take 10-25 min), which resets the
+        15-minute stale clock. ``kind`` picks the queue (notes review by default). 409 when the job is not running
+        or was claimed by another worker."""
+        worker_id = body.get("worker_id")
+        kind = body.get("kind") or "review"
+        if not isinstance(worker_id, str) or not worker_id:
+            raise HTTPException(status_code=400, detail="worker_id is required")
+        if kind == "split_suggestions":
+            beat = split_ai.heartbeat
+        elif kind == "intro_names" and intro_names is not None:
+            beat = intro_names.heartbeat
+        elif kind == "review":
+            beat = store.heartbeat_review
+        else:
+            raise HTTPException(status_code=400, detail="unknown kind")
+        if not await run_in_threadpool(beat, job_id, worker_id):
+            raise HTTPException(status_code=409, detail="job is not running for this worker")
+        return {"ok": True}
 
     @app.post("/v1/bridge/review/{review_id}/failure")
     async def fail_review_api(

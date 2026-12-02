@@ -1,5 +1,5 @@
-# COMPAT FIXTURE - do not edit. Verbatim copy of meeting_notes/client/queue.py from the 0.9.1-beta.4 client
-# (dev/0.9.1-beta.4; changed since 0.9.0-beta.2: stale upload claims), with only the meeting_notes.* imports rewritten to be
+# COMPAT FIXTURE - do not edit. Verbatim copy of meeting_notes/client/queue.py from the 0.9.1-beta.5 client
+# (dev/0.9.1-beta.5; changed since 0.9.0-beta.2: stale upload claims; a meeting deleted on the server finishes the queue entry quietly), with only the meeting_notes.* imports rewritten to be
 # package-relative (process_alive comes from the sibling ipc.py copy).
 """Uploading completed recordings when the server was (or becomes) reachable.
 
@@ -1120,6 +1120,14 @@ class UploadWorker:
                     client, job_id, entry_id=entry_id, progress_callback=report
                 )
             except _JobGone:
+                if self._session_deleted_on_server(client, session_dir):
+                    # Deleting the meeting on the server (web UI, Recently deleted) is the person's choice,
+                    # not a failure: finish the entry quietly, with no banner and no retry.
+                    log.info(
+                        "job %s for %s is gone because the meeting was deleted on the server; "
+                        "finishing the queue entry", job_id, entry_id,
+                    )
+                    return
                 if not session_dir.exists():
                     raise TranscriptionFailed(
                         f"the server no longer has job {job_id} and the local recording was already removed "
@@ -1139,6 +1147,29 @@ class UploadWorker:
             else:
                 log.info("not saving the transcript locally: %s was removed after the upload was confirmed", session_dir.name)
             return
+
+    @staticmethod
+    def _session_deleted_on_server(client, session_dir: Path) -> bool:
+        """True when the server says this meeting is deleted (in Recently deleted, or purged for good).
+
+        A purge with the local recording still here is not trusted as a deletion (it could be lost
+        server data): the caller re-finalizes from the local copy instead.
+        Any failure to find out (an older server without ``/v1/recordings/status``, a network error)
+        answers False, so the caller keeps its existing missing-job handling."""
+        session_id = session_dir.name
+        probe = getattr(client, "recordings_status", None)
+        if probe is None:
+            return False
+        try:
+            info = (probe([session_id]) or {}).get(session_id)
+        except Exception as exc:  # noqa: BLE001
+            log.info("could not ask the server whether %s was deleted (%s)", session_id, exc)
+            return False
+        if not isinstance(info, dict):
+            return False
+        if info.get("in_trash"):
+            return True
+        return info.get("on_server") is False and not session_dir.exists()
 
     def _server_accepts_opus(self, client) -> bool:
         """Whether the server's ``/health`` lists ``opus`` in ``track_formats`` (an older server: no).

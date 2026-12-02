@@ -849,3 +849,18 @@ def test_a_new_meetings_notes_wait_for_the_pipeline_job(tmp_path, monkeypatch):
     assert wait_for(lambda: rig.store.list_reviews("c1"))  # released when the job ended
     notes = rig.client.get(f"/v1/bridge/review/claim?worker_id=w&kinds={KINDS}").json()
     assert notes.get("kind") is None and notes["session_id"] == "c1"
+
+
+def test_heartbeat_keeps_an_intro_job_running_for_its_worker_only(env, monkeypatch):
+    tj = env.meeting("m1")
+    job = env.queue.enqueue("m1", tj)
+    url = f"/v1/bridge/review/{job['job_id']}/heartbeat"
+    body = {"worker_id": "w", "kind": "intro_names"}
+    assert env.client.post(url, headers=HDR, json=body).status_code == 409  # queued
+    assert env.claim().json()["id"] == job["job_id"]
+    first = env.queue.read(job["job_id"])["claimed_at"]
+    assert env.client.post(url, headers=HDR, json=body).status_code == 200
+    assert env.queue.read(job["job_id"])["claimed_at"] >= first
+    assert env.client.post(url, headers=HDR, json={**body, "worker_id": "x"}).status_code == 409
+    monkeypatch.setattr(intro.IntroNamesQueue, "STALE_SECONDS", 3600)
+    assert env.claim().status_code == 204  # beaten and fresh: not offered again

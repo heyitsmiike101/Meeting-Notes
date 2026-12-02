@@ -298,42 +298,121 @@ def test_control_rejects_ollama_login_and_supports_provider_aliases():
         control.start_login("ollama")
 
 
-def test_ollama_provider_processes_claim_and_validates_json(monkeypatch):
-    calls = []
-    worker = BridgeWorker(BridgeConfig("http://server", token="top-secret", worker_id="ollama-worker"))
-
+def _ollama_transport(calls, fake):
+    """A MockTransport playing Ollama (staged answers from the local_notes Fake) plus the review server."""
     def handler(request: httpx.Request):
         calls.append(request)
-        if request.url.path == "/v1/bridge/review/claim":
-            return httpx.Response(
-                200,
-                json={
-                    "id": "ollama-job",
-                    "transcript": "The transcript text.",
-                    "workflow": "Summarize the transcript.",
-                    "provider": {
-                        "name": "ollama",
-                        "ollama_base_url": "http://ollama:11434",
-                        "ollama_model": "llama3.2",
-                    },
-                },
-            )
-        if request.url.path == "/api/chat":
+        path = request.url.path
+        if path == "/v1/bridge/review/claim":
+            return httpx.Response(200, json={
+                "id": "ollama-job", "transcript": ln_transcript(), "workflow": "# Meeting Notes Workflow: Standard\n\nx",
+                "provider": {"name": "ollama", "ollama_base_url": "http://ollama:11434", "ollama_model": "llama3.2"},
+            })
+        if path == "/api/chat":
             body = json.loads(request.content)
-            assert body["model"] == "llama3.2"
-            assert body["stream"] is False
-            assert body["format"]["required"]
-            assert "The transcript text." in body["messages"][1]["content"]
-            return httpx.Response(200, json={"message": {"content": json.dumps(_notes())}})
-        if request.url.path.endswith("/complete"):
-            assert json.loads(request.content)["notes"]["title"] == "Planning"
+            assert body["model"] == "llama3.2" and body["stream"] is False and body["format"]
+            assert body["options"]["num_ctx"] == 8192
+            return httpx.Response(200, json={"message": {"content": fake(
+                messages=body["messages"], schema=body["format"])}})
+        if path.endswith("/heartbeat"):
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/complete"):
             return httpx.Response(200, json={"ok": True})
         raise AssertionError(request.url)
+    return httpx.MockTransport(handler)
 
-    worker.client = httpx.Client(transport=httpx.MockTransport(handler), timeout=2)
+
+def ln_transcript():
+    from test_local_notes import transcript
+    return transcript(30, 300)
+
+
+def test_ollama_provider_runs_the_staged_pipeline_and_heartbeats(monkeypatch):
+    from test_local_notes import Fake
+    calls = []
+    fake = Fake()
+    worker = BridgeWorker(BridgeConfig("http://server", token="top-secret", worker_id="ollama-worker"))
+    worker.client = httpx.Client(transport=_ollama_transport(calls, fake), timeout=2)
+    monkeypatch.setattr("meeting_notes.bridge.HEARTBEAT_SECONDS", 0)  # beat on every stage
     worker.run(once=True)
-    assert any(request.url.path == "/api/chat" for request in calls)
-    assert any(request.url.path.endswith("/complete") for request in calls)
+    chats = [c for c in calls if c.url.path == "/api/chat"]
+    assert len(chats) > 3  # chunks, consolidation and one call per field, not a single big call
+    beats = [c for c in calls if c.url.path == "/v1/bridge/review/ollama-job/heartbeat"]
+    assert beats and json.loads(beats[0].content) == {"worker_id": "ollama-worker", "kind": "review"}
+    assert beats[0].headers["authorization"] == "Bearer top-secret"
+    done = [c for c in calls if c.url.path.endswith("/complete")]
+    assert json.loads(done[0].content)["notes"]["title"] == "Release planning"
+    assert worker._kind is None and worker._job_id is None
+
+
+def test_ollama_heartbeat_is_throttled_and_its_errors_are_ignored(monkeypatch):
+    from test_local_notes import Fake
+    calls = []
+    inner = _ollama_transport(calls, Fake())
+
+    def flaky(request):
+        if request.url.path.endswith("/heartbeat"):
+            calls.append(request)
+            raise httpx.ConnectError("down")
+        return inner.handle_request(request)
+
+    worker = BridgeWorker(BridgeConfig("http://server", worker_id="w"))
+    worker.client = httpx.Client(transport=httpx.MockTransport(flaky), timeout=2)
+    worker.run(once=True)  # default 60 s throttle: the fast fake run sends no beat, and the job still completes
+    assert not [c for c in calls if c.url.path.endswith("/heartbeat")]
+    assert any(c.url.path.endswith("/complete") for c in calls)
+    monkeypatch.setattr("meeting_notes.bridge.HEARTBEAT_SECONDS", 0)
+    calls.clear()
+    worker = BridgeWorker(BridgeConfig("http://server", worker_id="w"))
+    worker.client = httpx.Client(transport=httpx.MockTransport(flaky), timeout=2)
+    worker.run(once=True)  # every beat raises: ignored
+    assert [c for c in calls if c.url.path.endswith("/heartbeat")]
+    assert any(c.url.path.endswith("/complete") for c in calls)
+
+
+def test_ollama_split_job_uses_the_staged_split_and_names_its_kind(monkeypatch):
+    from test_local_notes import Fake, split_text
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if request.url.path == "/v1/bridge/review/claim":
+            return httpx.Response(200, json={
+                "id": "s1", "kind": "split_suggestions", "transcript": split_text(),
+                "workflow": "w", "provider": {"name": "ollama", "ollama_base_url": "http://o", "ollama_model": "m"}})
+        if request.url.path == "/api/chat":
+            body = json.loads(request.content)
+            return httpx.Response(200, json={"message": {"content": json.dumps({"suggestions": []})}})
+        return httpx.Response(200, json={"ok": True})
+
+    worker = BridgeWorker(BridgeConfig("http://server", worker_id="w"))
+    worker.client = httpx.Client(transport=httpx.MockTransport(handler), timeout=2)
+    monkeypatch.setattr("meeting_notes.bridge.HEARTBEAT_SECONDS", 0)
+    worker.run(once=True)
+    paths = [c.url.path for c in calls]
+    assert "/v1/bridge/split-suggestions/s1/complete" in paths
+    beats = [c for c in calls if c.url.path.endswith("/heartbeat")]
+    assert beats and json.loads(beats[0].content)["kind"] == "split_suggestions"
+
+
+def test_ollama_failure_is_reported_as_a_bridge_error(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if request.url.path == "/v1/bridge/review/claim":
+            return httpx.Response(200, json={
+                "id": "j", "transcript": ln_transcript(), "workflow": "# Meeting Notes Workflow: Standard\n",
+                "provider": {"name": "ollama", "ollama_base_url": "http://o", "ollama_model": "m"}})
+        if request.url.path == "/api/chat":
+            return httpx.Response(404, json={"error": "model 'm' not found"})
+        return httpx.Response(200, json={"ok": True})
+
+    worker = BridgeWorker(BridgeConfig("http://server", worker_id="w"))
+    worker.client = httpx.Client(transport=httpx.MockTransport(handler), timeout=2)
+    with pytest.raises(BridgeError):
+        worker.run(once=True)
+    assert any(c.url.path == "/v1/bridge/review/j/failure" for c in calls)
 
 
 def _claude_worker_and_files(tmp_path):
@@ -549,29 +628,112 @@ def test_submit_login_code_writes_to_stdin_and_validates(monkeypatch):
     assert process.stdin.written == ["the-real-code\n"]
 
 
-def test_ollama_provider_accepts_openai_compatible_response(monkeypatch):
+def test_ollama_provider_requires_url_and_model(tmp_path):
     worker = BridgeWorker(BridgeConfig("http://server"))
-    worker.client = httpx.Client(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, json={"choices": [{"message": {"content": json.dumps(_notes())}}]}
-            )
-        ),
-        timeout=2,
-    )
-    import tempfile
+    for name in ("t.txt", "w.md", "s.json", "o.json"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    with pytest.raises(BridgeError, match="ollama_base_url"):
+        worker._run_ollama(tmp_path / "t.txt", tmp_path / "w.md", tmp_path / "o.json", tmp_path / "s.json", {})
 
-    with tempfile.TemporaryDirectory() as raw:
-        root = Path(raw)
-        transcript = root / "transcript.txt"
-        workflow = root / "workflow.md"
-        schema = root / "schema.json"
-        output = root / "notes.json"
-        transcript.write_text("transcript", encoding="utf-8")
-        workflow.write_text("workflow", encoding="utf-8")
-        schema.write_text(json.dumps(output_schema()), encoding="utf-8")
-        worker._run_ollama(
-            transcript, workflow, output, schema,
-            {"ollama_base_url": "http://ollama:11434", "ollama_model": "llama3.2"},
-        )
-        assert json.loads(output.read_text(encoding="utf-8"))["title"] == "Planning"
+
+def test_claude_oauth_token_reaches_the_cli_and_counts_as_logged_in(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-test-not-real")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+    from meeting_notes.bridge import _safe_child_env
+
+    env = _safe_child_env()
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-test-not-real"
+    assert "ANTHROPIC_API_KEY" not in env
+
+    def no_cli(*args, **kwargs):
+        raise AssertionError("no saved login to inspect when a token is set")
+
+    monkeypatch.setattr("meeting_notes.bridge.subprocess.run", no_cli)
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    status = control.status("claude")
+    assert status["state"] == "authenticated" and status["authenticated"] is True and status["token_auth"] is True
+    assert "sk-ant" not in json.dumps(status)
+    with pytest.raises(BridgeError):
+        control.start_login("claude")
+    with pytest.raises(BridgeError):
+        control.logout("claude")
+
+
+def test_claude_status_has_no_token_flag_without_the_token(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setattr("meeting_notes.bridge.subprocess.run", lambda *a, **k: type("R", (), {
+        "returncode": 1, "stdout": json.dumps({"loggedIn": False}), "stderr": ""})())
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    assert control.status("claude")["token_auth"] is False
+
+
+def _claude_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    return tmp_path / "claude" / "oauth-token"
+
+
+def test_saved_claude_token_reaches_the_cli_and_the_environment_wins(monkeypatch, tmp_path):
+    from meeting_notes.bridge import _claude_token_set, _claude_token_source, _safe_child_env
+
+    path = _claude_dir(monkeypatch, tmp_path)
+    assert not _claude_token_set() and "CLAUDE_CODE_OAUTH_TOKEN" not in _safe_child_env()
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    control.set_claude_token("  sk-ant-oat-file-token-not-real\n")
+    assert path.read_text(encoding="utf-8") == "sk-ant-oat-file-token-not-real"
+    assert _claude_token_set() and _claude_token_source() == "app"
+    assert _safe_child_env()["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-file-token-not-real"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-env-token-not-real")
+    assert _claude_token_source() == "environment"
+    assert _safe_child_env()["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-env-token-not-real"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "  ")  # an empty variable does not hide the saved token
+    assert _safe_child_env()["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-file-token-not-real"
+
+
+def test_claude_status_reports_token_source_and_never_the_token(monkeypatch, tmp_path):
+    _claude_dir(monkeypatch, tmp_path)
+
+    def no_cli(*args, **kwargs):
+        raise AssertionError("no saved login to inspect when a token is set")
+
+    monkeypatch.setattr("meeting_notes.bridge.subprocess.run", no_cli)
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    status = control.set_claude_token("sk-ant-oat-file-token-not-real")
+    assert status["token_auth"] is True and status["token_source"] == "app" and status["authenticated"] is True
+    assert "sk-ant" not in json.dumps(status)
+    with pytest.raises(BridgeError):
+        control.start_login("claude")
+    with pytest.raises(BridgeError):
+        control.logout("claude")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-env-token-not-real")
+    control._status_cache = None
+    assert control.status("claude")["token_source"] == "environment"
+    with pytest.raises(BridgeError, match="server environment"):
+        control.set_claude_token("sk-ant-oat-other-token-not-real")
+
+
+def test_claude_token_file_is_private_and_removable(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    path = _claude_dir(monkeypatch, tmp_path)
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    control.set_claude_token("sk-ant-oat-file-token-not-real")
+    if sys.platform != "win32":
+        assert os.stat(path).st_mode & 0o777 == 0o600
+    assert not list(path.parent.glob("*.tmp"))
+    monkeypatch.setattr("meeting_notes.bridge.subprocess.run", lambda *a, **k: type("R", (), {
+        "returncode": 1, "stdout": json.dumps({"loggedIn": False}), "stderr": ""})())
+    status = control.remove_claude_token()
+    assert not path.exists() and status["token_auth"] is False and status["token_source"] is None
+    control.remove_claude_token()  # removing nothing is fine
+
+
+@pytest.mark.parametrize("bad", ["", "   ", None, 12, "short", "a" * 1001, "two words here are not a token",
+                                 "line1-aaaaaaaaaaaaaaaaaaaa\nline2-aaaaaaaaaaaaaaaa"])
+def test_claude_token_input_is_checked(monkeypatch, tmp_path, bad):
+    path = _claude_dir(monkeypatch, tmp_path)
+    control = BridgeControl(BridgeConfig("http://server", control_port=0))
+    with pytest.raises(BridgeError):
+        control.set_claude_token(bad)
+    assert not path.exists()

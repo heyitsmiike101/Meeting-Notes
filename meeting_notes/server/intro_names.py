@@ -177,7 +177,7 @@ class IntroNamesQueue:
                     logger.exception("session %s: queueing the notes held for introductions failed", session_id)
         return out
 
-    def claim_next(self) -> Optional[dict]:
+    def claim_next(self, worker_id: Optional[str] = None) -> Optional[dict]:
         now = time.time()
         with self._lock:
             for job in self._all():
@@ -191,7 +191,7 @@ class IntroNamesQueue:
                     job.update(status="error", error="meeting no longer exists", updated=now)
                     self._write(job)
                     continue
-                job.update(status="running", claimed_at=now, updated=now, error=None)
+                job.update(status="running", claimed_at=now, updated=now, error=None, worker_id=worker_id)
                 self._write(job)
                 return job
         return None
@@ -209,6 +209,18 @@ class IntroNamesQueue:
         superseded one (the route answers 404 / 409)."""
         with self._lock:
             return self._active(job_id)
+
+    def heartbeat(self, job_id: str, worker_id: str) -> bool:
+        """Refresh ``claimed_at`` of a running job claimed by ``worker_id`` (keeps it from being requeued as stale).
+        False when the job is not running or belongs to another worker."""
+        with self._lock:
+            job = self._read(job_id)
+            if job is None or job.get("status") != "running" or job.get("worker_id") != worker_id:
+                return False
+            now = time.time()
+            job.update(claimed_at=now, updated=now)
+            self._write(job)
+            return True
 
     def complete(self, job_id: str, applied: list) -> dict:
         with self._lock:

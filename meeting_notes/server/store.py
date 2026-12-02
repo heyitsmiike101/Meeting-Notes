@@ -1802,7 +1802,7 @@ class Store:
             self._index_review_status(review)
             return review
 
-    def claim_next_review(self, stale_after: float = REVIEW_STALE_SECONDS) -> Optional[dict]:
+    def claim_next_review(self, stale_after: float = REVIEW_STALE_SECONDS, worker_id: Optional[str] = None) -> Optional[dict]:
         """Atomically claim the oldest queued review.
 
         A worker that died while processing a review leaves it running. Such
@@ -1820,10 +1820,22 @@ class Store:
             if not queued:
                 return None
             review = queued[-1]  # list is newest-first; claim oldest first
-            review.update({"status": "running", "claimed_at": now, "updated": now, "error": None})
+            review.update({"status": "running", "claimed_at": now, "updated": now, "error": None, "worker_id": worker_id})
             _atomic_write_json(self.review_path(review["review_id"]), review)
             self._index_review_status(review)
             return review
+
+    def heartbeat_review(self, review_id: str, worker_id: str) -> bool:
+        """Refresh ``claimed_at`` of a running review claimed by ``worker_id`` so it is not requeued as stale while a
+        slow (local) model works on it. False when the review is not running or belongs to another worker."""
+        with self._reviews_lock:
+            review = self._read_review_unlocked(review_id)
+            if review is None or review.get("status") != "running" or review.get("worker_id") != worker_id:
+                return False
+            now = time.time()
+            review.update({"claimed_at": now, "updated": now})
+            _atomic_write_json(self.review_path(review_id), review)
+            return True
 
     def record_review_template_if_unset(self, review_id: str, template: dict) -> dict:
         """Stamp the default note type on a review that was queued without one

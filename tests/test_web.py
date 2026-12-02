@@ -1030,3 +1030,119 @@ def test_no_page_uses_browser_popups(tmp_path, monkeypatch):
         assert not popup.findall(page.replace("window.confirm(", "")), path
         if "confirmDialog(" in page.split("function confirmDialog", 1)[-1]:
             assert 'id="confirm-dialog"' in page, f"{path} calls confirmDialog without its dialog markup"
+
+
+def _fake_bridge(monkeypatch, seen, reply=None, status_code=200):
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return reply if reply is not None else {"provider": "claude", "state": "awaiting_user", "authenticated": False}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, **kwargs):
+            seen.append((method, url, kwargs.get("json")))
+            return FakeResponse()
+
+    monkeypatch.setattr("meeting_notes.server.app.httpx.AsyncClient", FakeAsyncClient)
+
+
+def test_connect_uses_the_provider_picked_on_the_page_and_saves_it(tmp_path, monkeypatch):
+    import dataclasses
+
+    from meeting_notes.server import settings as settings_mod
+
+    monkeypatch.setenv("MEETING_NOTES_TOKEN", "server-secret")
+    monkeypatch.setenv("MEETING_NOTES_BRIDGE_CONTROL_URL", "http://bridge:8765")
+    app = make_app(tmp_path)
+    store = app.state.store
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer server-secret"}
+    saved = settings_mod.load_settings(store.root)
+    settings_mod.save_settings(store.root, dataclasses.replace(saved, ai_provider="ollama", ollama_model="m"))
+    before = settings_mod.load_settings(store.root).revision
+    seen = []
+    _fake_bridge(monkeypatch, seen)
+    # No provider and a saved one without a login: still the 409 message, nothing sent, nothing changed.
+    refused = client.post("/v1/bridge/control/login", headers=headers)
+    assert refused.status_code == 409 and "before connecting" in refused.json()["detail"]
+    assert client.post("/v1/bridge/control/login", json={"provider": "ollama"}, headers=headers).status_code == 409
+    assert seen == [] and settings_mod.load_settings(store.root).ai_provider == "ollama"
+    # The picked provider is saved (no revision bump, so an open form can still save) and used.
+    assert client.post("/v1/bridge/control/login", json={"provider": "claude"}, headers=headers).status_code == 200
+    after = settings_mod.load_settings(store.root)
+    assert after.ai_provider == "claude" and after.revision == before
+    assert seen == [("POST", "http://bridge:8765/v1/bridge/control/login", {"provider": "claude"})]
+    seen.clear()
+    assert client.post("/v1/bridge/control/login/code", json={"provider": "claude", "code": "c"},
+                       headers=headers).status_code == 200
+    assert client.post("/v1/bridge/control/logout", json={"provider": "codex"}, headers=headers).status_code == 200
+    assert settings_mod.load_settings(store.root).ai_provider == "codex"
+    assert [c[2]["provider"] for c in seen] == ["claude", "codex"]
+    # Status for the picked provider does not save anything.
+    client.get("/v1/bridge/control/status?provider=claude", headers=headers)
+    assert seen[-1][1].endswith("/status?provider=claude")
+    assert settings_mod.load_settings(store.root).ai_provider == "codex"
+
+
+def test_claude_token_is_forwarded_checked_and_never_echoed(tmp_path, monkeypatch):
+    from meeting_notes.server import settings as settings_mod
+
+    secret = "sk-ant-oat01-this-is-a-test-token-not-real"
+    monkeypatch.setenv("MEETING_NOTES_TOKEN", "server-secret")
+    monkeypatch.setenv("MEETING_NOTES_BRIDGE_CONTROL_URL", "http://bridge:8765")
+    checks = []
+    app = create_app(data_root=str(tmp_path / "data"),
+                     ai_login_verify=lambda provider: checks.append(provider) or {"result": "login_failed"})
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer server-secret"}
+    seen = []
+    _fake_bridge(monkeypatch, seen, {"provider": "claude", "token_auth": True, "token_source": "app"})
+    response = client.post("/v1/ai/claude-token", json={"token": f"  {secret}\n"}, headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert secret not in response.text
+    assert body["answer"] == "login_failed" and body["token_auth"] is True and body["token_source"] == "app"
+    assert seen == [("POST", "http://bridge:8765/v1/bridge/control/claude-token", {"token": secret})]
+    assert checks == ["claude"]  # the real check ran, for Claude (which is now the saved provider)
+    assert settings_mod.load_settings(app.state.store.root).ai_provider == "claude"
+    seen.clear()
+    removed = client.delete("/v1/ai/claude-token", headers=headers)
+    assert removed.status_code == 200 and secret not in removed.text
+    assert seen == [("DELETE", "http://bridge:8765/v1/bridge/control/claude-token", None)]
+    assert client.post("/v1/ai/claude-token", json={"token": "x"}).status_code == 401
+    seen.clear()
+    for bad in ({"token": ""}, {"token": "  "}, {"token": 5}, {}, {"token": "two words"}, {"token": "a" * 1001}):
+        assert client.post("/v1/ai/claude-token", json=bad, headers=headers).status_code == 400
+    assert seen == []
+
+
+def test_bridge_refusal_detail_reaches_the_token_route(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEETING_NOTES_TOKEN", "server-secret")
+    monkeypatch.setenv("MEETING_NOTES_BRIDGE_CONTROL_URL", "http://bridge:8765")
+    client = TestClient(make_app(tmp_path))
+    _fake_bridge(monkeypatch, [], {"detail": "A Claude token is set in the server environment"}, status_code=400)
+    response = client.post("/v1/ai/claude-token", json={"token": "sk-ant-oat01-this-is-a-test-token"},
+                           headers={"Authorization": "Bearer server-secret"})
+    assert response.status_code == 400 and "server environment" in response.json()["detail"]
+
+
+def test_settings_page_shows_errors_and_the_claude_token_field(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEETING_NOTES_TOKEN", raising=False)
+    text = TestClient(make_app(tmp_path)).get("/settings").text
+    assert 'id="ai-error"' in text and 'role="alert"' in text
+    assert 'type="password" id="claude-token-input"' in text
+    assert "claude setup-token" in text and "Lasts about a year" in text
+    assert 'id="claude-token-save"' in text and 'id="claude-token-remove"' in text
+    assert "/v1/ai/claude-token" in text
+    assert 'provider: "claude"' in text and "aiShowError(e.message)" in text

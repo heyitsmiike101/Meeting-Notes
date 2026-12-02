@@ -239,3 +239,28 @@ def test_session_rename_does_not_lose_concurrent_upload_metadata(tmp_path):
     assert meta["name"] == "User rename"
     assert isinstance(meta["name_updated_at"], float)
     assert meta["upload"] == {"state": "uploading", "percent": 50}
+
+
+def test_heartbeat_keeps_a_long_running_review_from_being_requeued(tmp_path):
+    from meeting_notes.server.store import _atomic_write_json
+    store, _ = ready_store(tmp_path)
+    review = store.create_review("session-1")
+    claimed = store.claim_next_review(worker_id="w1")
+    assert claimed["worker_id"] == "w1"
+    claimed["claimed_at"] = time.time() - 100  # claimed long ago, still being worked on
+    _atomic_write_json(store.review_path(review["review_id"]), claimed)
+    assert store.heartbeat_review(review["review_id"], "w1") is True
+    assert store.claim_next_review(stale_after=10) is None  # not stale any more
+    assert store.read_review(review["review_id"])["status"] == "running"
+
+
+def test_heartbeat_is_refused_for_another_worker_or_a_review_that_is_not_running(tmp_path):
+    store, _ = ready_store(tmp_path)
+    review = store.create_review("session-1")
+    rid = review["review_id"]
+    assert store.heartbeat_review(rid, "w1") is False  # queued
+    store.claim_next_review(worker_id="w1")
+    assert store.heartbeat_review(rid, "w2") is False
+    assert store.heartbeat_review("nope", "w1") is False
+    store.complete_review(rid, {"summary": "x"})
+    assert store.heartbeat_review(rid, "w1") is False  # done
