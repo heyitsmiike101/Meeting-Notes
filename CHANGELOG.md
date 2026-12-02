@@ -3,7 +3,7 @@
 Notable changes per release, newest first. Versions are the packaged client and
 server version (`meeting_notes/__init__.py`). Earlier history is in git.
 
-## Unreleased
+## 0.9.2-beta.1 (dev pre-release)
 - Client: **compact view is now a top bar.** The slim bar on the right edge is replaced by an always-on-top bar docked
   to the top of a screen: meeting name, people count, note type, Start / Stop, microphone and meeting-audio icons with
   level meters, the recording dot and elapsed time (grey "Idle" when not recording), a Notes button and the latest
