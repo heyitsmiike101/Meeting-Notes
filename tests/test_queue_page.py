@@ -246,6 +246,7 @@ DAY = 24 * 3600
 def finish(store, job_id, when, state=None):
     """Pin when a job ended in the index (its ``updated`` time), optionally changing its state."""
     row = [r for r in store.index.jobs_for_session(store.read_job(job_id)["session_id"]) if r["job_id"] == job_id][0]
+    store.update_job(job_id, finished_at=when)
     store.index.upsert_job(job_id=job_id, session_id=row["session_id"], state=state or row["state"],
                            progress=row["progress"], error=row["error"], created=row["created"], updated=when)
 
@@ -336,6 +337,58 @@ def test_history_is_capped_and_pages_with_before(client, store):
     assert resp.status_code == 200
     assert ids(resp.json()["history"]) == created[50:] and resp.json()["more"] is False
     assert len(client.get("/v1/queue/history", params={"limit": 5}).json()["history"]) == 5
+
+
+def test_history_keeps_its_finish_times_after_a_reindex(store):
+    session(store, "a")
+    old = job(store, "a", state=wire.JobState.DONE)
+    three_days_ago = time.time() - 3 * DAY
+    store.update_job(old, finished_at=three_days_ago)
+    recent = job(store, "a", state=wire.JobState.DONE)
+    store.update_job(recent, finished_at=time.time() - 60)
+    store.reindex()
+    rows = queue_view.history_page(store, settings=settings_mod.load_settings(store.root))["history"]
+    assert ids(rows) == [recent, old]
+    assert abs(rows[1]["finished_at"] - three_days_ago) < 1
+    # a record written before finished_at existed falls back to its file's mtime, not "now"
+    legacy = job(store, "a", state=wire.JobState.DONE)
+    record = store.read_job(legacy)
+    record.pop("finished_at", None)
+    store_mod._atomic_write_json(store.job_path(legacy), record)
+    import os
+    os.utime(store.job_path(legacy), (three_days_ago - 5, three_days_ago - 5))
+    store.reindex()
+    rows = queue_view.history_page(store, settings=settings_mod.load_settings(store.root))["history"]
+    assert ids(rows)[:2] == [recent, old] and legacy in ids(rows)
+    assert abs([r for r in rows if r["id"] == legacy][0]["finished_at"] - (three_days_ago - 5)) < 1
+
+
+def test_a_restarted_job_loses_its_finish_time(store):
+    session(store, "a")
+    j = job(store, "a", state=wire.JobState.DONE)
+    assert store.read_job(j)["finished_at"]
+    store.update_job(j, state=wire.JobState.RUNNING)
+    assert "finished_at" not in store.read_job(j)
+
+
+def test_history_is_cached_between_polls(store, monkeypatch):
+    session(store, "a")
+    first = job(store, "a", state=wire.JobState.DONE)
+    now = time.time()
+    settings = settings_mod.load_settings(store.root)
+    assert ids(queue_view.build_queue(store, settings=settings, now=now)["history"]) == [first]
+    reads = []
+    real = store.read_job
+    monkeypatch.setattr(store, "read_job", lambda job_id: reads.append(job_id) or real(job_id))
+    again = queue_view.build_queue(store, settings=settings, now=now + 3)
+    assert ids(again["history"]) == [first] and reads == []
+    second = job(store, "a", state=wire.JobState.ERROR, error="boom")
+    reads.clear()
+    fresh = queue_view.build_queue(store, settings=settings, now=now + 6)
+    assert ids(fresh["history"]) == [second, first] and reads
+    # a trashed meeting drops out at the next poll
+    store.trash_session("a")
+    assert queue_view.build_queue(store, settings=settings, now=now + 9)["history"] == []
 
 
 def test_history_route_needs_the_token(tmp_path, monkeypatch):

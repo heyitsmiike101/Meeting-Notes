@@ -277,7 +277,7 @@ def _history_job(row: dict, job: dict, names: _Names, now: float) -> dict:
     item = _base(job, names, now)
     item.pop("waited_seconds", None)
     compute = job.get("compute") if isinstance(job.get("compute"), dict) else {}
-    finished = _num(row.get("updated"))
+    finished = _num(job.get("finished_at")) or _num(row.get("updated"))
     if compute.get("status") in ("leased", "done"):
         helper = str(compute.get("helper_name") or "").strip()
         item["where"] = f"GPU helper {helper}" if helper else "GPU helper"
@@ -313,6 +313,16 @@ def _history_review(row: dict, review: dict, names: _Names, now: float, settings
     if status == "failed":
         item["error"] = str(review.get("error") or "").strip()[:ERROR_TEXT_LIMIT]
     return item
+
+
+_history_cache: dict = {}  # store root -> (signature, minute, page)
+
+
+def _trash_stamp(store):
+    try:
+        return store.trash_dir.stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def history_page(store, *, settings, now: Optional[float] = None, before: Optional[float] = None,
@@ -367,6 +377,21 @@ def history_page(store, *, settings, now: Optional[float] = None, before: Option
             break
         out.append(item)
     return {"history": out, "more": more}
+
+
+def _cached_history(store, settings, now: float) -> dict:
+    """The 7-day history, rebuilt only when a job or review finished, a meeting was trashed or restored, the
+    notes provider changed, or the minute rolled over (so the 7-day cutoff and "today" labels stay right). The page is
+    polled every few seconds and a rebuild reads up to 50 records."""
+    key = str(store.root)
+    stamp = (store.index.history_signature(), _trash_stamp(store), str(getattr(settings, "ai_provider", "")),
+             int(now // 60))
+    hit = _history_cache.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    page = history_page(store, settings=settings, now=now)
+    _history_cache[key] = (stamp, page)
+    return page
 
 
 def summarize_settings(settings) -> dict:
@@ -435,7 +460,7 @@ def build_queue(store, *, settings, helpers: Optional[list] = None, now: Optiona
         r.pop("sort", None)
     running.sort(key=lambda r: r.get("started_at") or r["created"])
 
-    page = history_page(store, settings=settings, now=now)
+    page = _cached_history(store, settings, now)
     return {
         "now": now,
         "running": running,

@@ -123,6 +123,22 @@ def job_stages(job: dict) -> dict:
     return {"stage": stage, "transcribe_percent": transcribe, "speakers_percent": speakers}
 
 
+def _num_or(value, default):
+    try:
+        return float(value) if value else default
+    except (TypeError, ValueError):
+        return default
+
+
+def stamp_finished(record: dict, now: float) -> None:
+    """Keep ``finished_at`` (when a job ended; internal, like ``created``) in step with its state: set once when the
+    job reaches a state other than queued/running, cleared when it starts again."""
+    if record.get("state") in (wire.JobState.QUEUED, wire.JobState.RUNNING):
+        record.pop("finished_at", None)
+    elif record.get("state") and not record.get("finished_at"):
+        record["finished_at"] = now
+
+
 def is_superseded_job(job: dict) -> bool:
     return bool(job.get("superseded")) or job.get("error") == JOB_SUPERSEDED_ERROR
 
@@ -1090,6 +1106,7 @@ class Store:
                     job["state"] = wire.JobState.ERROR
                     job["error"] = "Interrupted: the meeting was deleted while this was pending."
                     job["progress"] = 1.0
+                    stamp_finished(job, time.time())
                     _atomic_write_json(self.job_path(job["job_id"]), job)
             media_dir = self.media_session_dir(session_id)
             entry = self._trash_entry(session_id)
@@ -1311,6 +1328,12 @@ class Store:
         if not job or not job.get("session_id"):
             return
         now = time.time()
+        updated = _num_or(job.get("finished_at"), None)
+        if updated is None and job.get("state") not in (wire.JobState.QUEUED, wire.JobState.RUNNING):
+            try:  # an older record with no finished_at: when its file was last written
+                updated = os.path.getmtime(self.job_path(job_id))
+            except OSError:
+                updated = None
         self.index.upsert_job(
             job_id=job_id,
             session_id=job["session_id"],
@@ -1318,7 +1341,7 @@ class Store:
             progress=job.get("progress"),
             error=job.get("error"),
             created=job.get("created", now),
-            updated=now,
+            updated=now if updated is None else updated,
             kind=job.get("kind"),
         )
         transcript = self.read_transcript(job_id)
@@ -1495,6 +1518,7 @@ class Store:
                 # Recently deleted while it ran. Don't resurrect an orphan.
                 return
             record.update(fields)
+            stamp_finished(record, time.time())
             _atomic_write_json(self.job_path(job_id), record)
         self._index_job_record(job_id, record)
 
@@ -1517,6 +1541,7 @@ class Store:
                     return None
             for key, value in fields.items():
                 _set_dotted(record, key, value)
+            stamp_finished(record, time.time())
             _atomic_write_json(self.job_path(job_id), record)
         self._index_job_record(job_id, record)
         return record
@@ -1531,7 +1556,7 @@ class Store:
             progress=record.get("progress"),
             error=record.get("error"),
             created=record.get("created", now),
-            updated=now,
+            updated=_num_or(record.get("finished_at"), now),
             kind=record.get("kind"),
         )
         if session_id:

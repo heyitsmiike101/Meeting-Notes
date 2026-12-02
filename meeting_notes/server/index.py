@@ -567,6 +567,18 @@ class Index:
         with self._lock:
             return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
 
+    def history_signature(self) -> tuple:
+        """(newest, count) of the finished jobs and of the finished reviews: changes when history does."""
+        with self._lock:
+            jobs = self._conn.execute(
+                "SELECT MAX(updated), COUNT(*) FROM jobs WHERE state IS NOT NULL AND state NOT IN ('queued', 'running')"
+            ).fetchone()
+            reviews = self._conn.execute(
+                "SELECT MAX(COALESCE(updated, created)), COUNT(*) FROM review_statuses "
+                "WHERE status NOT IN ('queued', 'running')"
+            ).fetchone()
+            return tuple(jobs) + tuple(reviews)
+
     def finished_reviews(self, *, before: Optional[tuple] = None, since: Optional[float] = None, limit: int = 100) -> List[dict]:
         """Each meeting's newest review that is not queued/running, newest first by ``finished`` (``updated``, or
         ``created`` for rows an older release wrote). ``before`` = ``(finished, review_id)``."""
