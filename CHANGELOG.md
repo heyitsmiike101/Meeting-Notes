@@ -4,6 +4,11 @@ Notable changes per release, newest first. Versions are the packaged client and
 server version (`meeting_notes/__init__.py`). Earlier history is in git.
 
 ## Unreleased
+- Server: **the Queue page has a History table** below the work in the queue: everything that finished in the last 7
+  days (transcriptions, speaker labels and meeting notes), newest first, with when it finished, how long it took and
+  how it ended (Done, Failed with the reason, or Cancelled). **Show more** loads older rows. It replaces the "Recent
+  failures" table. `GET /v1/queue` gains `history` and `history_more` (`failures` is unchanged) and there is a new
+  `GET /v1/queue/history?before=&limit=`. Documented in `docs/reference.md`.
 
 ## 0.9.1-beta.5 (dev pre-release)
 - Client: **a meeting you delete on the server no longer shows as a failed transcription.** When the server has no

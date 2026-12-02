@@ -1,4 +1,4 @@
-"""The Queue page's data: what is running, what is waiting (and for what), and what failed lately.
+"""The Queue page's data: what is running, what is waiting (and for what), what failed lately and what finished (history).
 
 One pure function, ``build_queue``, assembles it from the store (``GET /v1/queue`` and the tests call it). It is polled
 every few seconds, so it never scans job files: active jobs come from the SQLite index (``jobs`` by state, the newest
@@ -17,6 +17,7 @@ These three lanes run side by side, so the order is exact inside a lane and only
 
 from __future__ import annotations
 
+import heapq
 import logging
 import time
 from typing import Optional
@@ -30,6 +31,9 @@ logger = logging.getLogger("meeting_notes.server.queue_view")
 FAILURE_WINDOW_SECONDS = 24 * 3600
 MAX_FAILURES = 20
 ERROR_TEXT_LIMIT = 240
+HISTORY_WINDOW_SECONDS = 7 * 24 * 3600
+HISTORY_PAGE = 50
+_HISTORY_BATCH = 100
 
 LANE_HELPER, LANE_SERVER, LANE_NOTES = "helper", "server", "notes"
 _LANE_ORDER = {LANE_HELPER: 0, LANE_SERVER: 1, LANE_NOTES: 2}
@@ -47,7 +51,10 @@ PIPELINE_STEPS = {
     "speaker_labels_in_person": "Identify speakers",
     "notes": "Generate notes",
 }
-STATUS_LABELS = {"running": "Running", "waiting": "Waiting", "failed": "Failed"}
+STATUS_LABELS = {"running": "Running", "waiting": "Waiting", "failed": "Failed", "done": "Done",
+                 "cancelled": "Cancelled"}
+# Index states of finished work that show under another name (a job that failed is stored as ``error``).
+_END_STATUS = {"error": "failed", "withdrawn": "cancelled", "canceled": "cancelled"}
 ORDER_HINT = (
     "Work waiting for a GPU helper, work waiting for this server and queued notes are separate lines that run "
     "side by side. Inside each line the order is exact; between lines this list is only ordered by what is "
@@ -243,6 +250,125 @@ def _failures(store, names: _Names, now: float) -> list:
     return out
 
 
+def _end_status(state) -> str:
+    state = str(state or "").strip().lower()
+    return _END_STATUS.get(state, state or "done")
+
+
+def _duration(started, finished) -> Optional[int]:
+    if started is None or finished is None or finished < started:
+        return None
+    return int(finished - started)
+
+
+def _stream(fetch, start):
+    """Rows from ``fetch(before=(time, id), limit=n)``, newest first, a batch at a time. ``start`` is the first
+    cursor (None = from the newest); the next one is the (time, id) of the last row of a full batch."""
+    before = start
+    while True:
+        rows = fetch(before, _HISTORY_BATCH)
+        yield from rows
+        if len(rows) < _HISTORY_BATCH:
+            return
+        before = rows[-1]["_cursor"]
+
+
+def _history_job(row: dict, job: dict, names: _Names, now: float) -> dict:
+    item = _base(job, names, now)
+    item.pop("waited_seconds", None)
+    compute = job.get("compute") if isinstance(job.get("compute"), dict) else {}
+    finished = _num(row.get("updated"))
+    if compute.get("status") in ("leased", "done"):
+        helper = str(compute.get("helper_name") or "").strip()
+        item["where"] = f"GPU helper {helper}" if helper else "GPU helper"
+        item["helper_name"] = helper
+        started = _num(compute.get("claimed_at"))
+    else:
+        item["where"] = "This server"
+        started = _num(job.get("started_at"))
+    status = _end_status(row.get("state") or job.get("state"))
+    item.update(finished_at=finished, duration_seconds=_duration(started, finished), status=status,
+                status_label=STATUS_LABELS.get(status) or status.capitalize())
+    if status == "failed":
+        item["error"] = str(job.get("error") or row.get("error") or "").strip()[:ERROR_TEXT_LIMIT]
+    return item
+
+
+def _history_review(row: dict, review: dict, names: _Names, now: float, settings) -> dict:
+    session_id = str(review.get("session_id") or row.get("session_id") or "")
+    info = names.get(session_id)
+    finished = _num(row.get("finished"))
+    provider = str(getattr(settings, "ai_provider", "") or "")
+    status = _end_status(review.get("status") or row.get("status"))
+    item = {
+        "type": "notes", "id": review.get("review_id") or row.get("review_id"), "session_id": session_id,
+        "title": info["title"], "board": info["board"], "kind": "notes", "kind_label": KIND_LABELS["notes"],
+        "pipeline_step": PIPELINE_STEPS["notes"], "notes_follow": False,
+        "created": _num(review.get("created")) or _num(row.get("created")) or now,
+        "template_name": review.get("template_name") or row.get("template_name") or None,
+        "where": f"AI notes ({provider})" if provider and provider != "disabled" else "AI notes",
+        "finished_at": finished, "duration_seconds": _duration(_num(review.get("claimed_at")), finished),
+        "status": status, "status_label": STATUS_LABELS.get(status) or status.capitalize(),
+    }
+    if status == "failed":
+        item["error"] = str(review.get("error") or "").strip()[:ERROR_TEXT_LIMIT]
+    return item
+
+
+def history_page(store, *, settings, now: Optional[float] = None, before: Optional[float] = None,
+                 limit: int = HISTORY_PAGE, window: Optional[float] = HISTORY_WINDOW_SECONDS) -> dict:
+    """Finished work (transcription and speakers jobs, notes reviews), newest first: ``{"history": [...], "more":
+    bool}``. ``before`` keeps only work that finished earlier than that time; ``window`` (seconds back from ``now``;
+    None = no limit) bounds how far back. Read from the index, with a full record read only for each row returned.
+    Superseded jobs and trashed meetings are skipped."""
+    now = time.time() if now is None else float(now)
+    limit = max(1, min(int(limit), 200))
+    since = None if window is None else now - window
+    start = None if before is None else (float(before), "")  # "" sorts below every id: strictly earlier only
+
+    def job_rows(cursor, n):
+        rows = store.finished_jobs(before=cursor, since=since, limit=n)
+        for r in rows:
+            r["_cursor"] = (r["updated"], r["job_id"])
+        return rows
+
+    def review_rows(cursor, n):
+        rows = store.finished_reviews(before=cursor, since=since, limit=n)
+        for r in rows:
+            r["_cursor"] = (r["finished"], r["review_id"])
+        return rows
+
+    jobs = (("job", _num(r.get("updated")) or 0.0, r["job_id"], r) for r in _stream(job_rows, start))
+    reviews = (("review", _num(r.get("finished")) or 0.0, r["review_id"], r) for r in _stream(review_rows, start))
+    names = _Names(store)
+    out: list = []
+    more = False
+    for kind, _finished, _id, row in heapq.merge(jobs, reviews, key=lambda t: -t[1]):
+        session_id = str(row.get("session_id") or "")
+        try:
+            if not session_id or store.is_trashed(session_id):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        if kind == "job":
+            if row.get("error") == store_mod.JOB_SUPERSEDED_ERROR:
+                continue
+            job = store.read_job(row["job_id"])
+            if job is None or store_mod.is_superseded_job(job):
+                continue
+            item = _history_job(row, job, names, now)
+        else:
+            review = store.read_review(row["review_id"])
+            if review is None:
+                continue
+            item = _history_review(row, review, names, now, settings)
+        if len(out) >= limit:
+            more = True
+            break
+        out.append(item)
+    return {"history": out, "more": more}
+
+
 def summarize_settings(settings) -> dict:
     """The queue-related settings the page shows read-only (it edits the others through ``/v1/settings``)."""
     types = list(getattr(settings, "auto_notes_types", None) or [])
@@ -309,12 +435,15 @@ def build_queue(store, *, settings, helpers: Optional[list] = None, now: Optiona
         r.pop("sort", None)
     running.sort(key=lambda r: r.get("started_at") or r["created"])
 
+    page = history_page(store, settings=settings, now=now)
     return {
         "now": now,
         "running": running,
         "waiting": waiting,
         "order_hint": ORDER_HINT,
         "failures": _failures(store, names, now),
+        "history": page["history"],
+        "history_more": page["more"],
         "helpers": list(helpers or []),
         "settings": summarize_settings(settings),
     }

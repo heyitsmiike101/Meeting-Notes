@@ -1448,7 +1448,7 @@ ul.people-list { margin-bottom:24px; }
 .qsect { margin:0 0 28px; }
 .qsect .sect-sub { margin-top:0; }
 .qsect .count { color:var(--text-3); font-weight:400; }
-.qempty[hidden], .qfail[hidden], .qtable[hidden] { display:none; }
+.qempty[hidden], .qtable[hidden], #q-hist-more[hidden] { display:none; }
 .qtable table { min-width:640px; }
 .qtable td { vertical-align:top; }
 .qtable td:nth-child(2) { min-width:118px; }

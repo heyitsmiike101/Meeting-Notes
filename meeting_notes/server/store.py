@@ -1568,6 +1568,14 @@ class Store:
         """Index rows of the jobs in these states (see ``Index.jobs_in_states``)."""
         return self.index.jobs_in_states(states, **kwargs)
 
+    def finished_jobs(self, **kwargs) -> List[dict]:
+        """Index rows of jobs that ended (see ``Index.finished_jobs``)."""
+        return self.index.finished_jobs(**kwargs)
+
+    def finished_reviews(self, **kwargs) -> List[dict]:
+        """Index rows of each meeting's newest finished review (see ``Index.finished_reviews``)."""
+        return self.index.finished_reviews(**kwargs)
+
     def active_reviews(self) -> List[dict]:
         """Full records of the queued and running meeting-note reviews, oldest first. Found through the review
         status index, so only these few files are read."""
@@ -1695,10 +1703,15 @@ class Store:
             created = float(review.get("created", 0))
         except (TypeError, ValueError):
             created = 0.0
+        try:
+            updated = float(review.get("completed_at") or review.get("updated") or 0) or None
+        except (TypeError, ValueError):
+            updated = None
         self.index.upsert_review_status(
             session_id=session_id, review_id=review_id, status=status, created=created,
             template_id=str(review.get("template_id") or "") or None,
             template_name=str(review.get("template_name") or "") or None,
+            updated=updated,
         )
         self._index_notes(review, session_id=session_id, review_id=review_id)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -84,6 +85,15 @@ def install_settings_pages(
     async def queue_api(_auth: None = Depends(auth.require_token)):
         """The Queue page's data: running work, what waits and why, the GPU helpers, and recent failures."""
         return await run_in_threadpool(_queue_view)
+
+    @app.get("/v1/queue/history")
+    async def queue_history_api(before: Optional[float] = None, limit: int = 50,
+                                _auth: None = Depends(auth.require_token)):
+        """Finished work older than ``before`` (a Unix time), newest first, with no 7-day limit: the Queue page's
+        "Show more". ``{"history": [...], "more": bool}``."""
+        return await run_in_threadpool(
+            lambda: queue_view.history_page(store, settings=settings_mod.load_settings(store.root), before=before,
+                                            limit=limit, window=None))
 
     def _queue_view() -> dict:
         helpers = _gpu_helpers_view()["helpers"]

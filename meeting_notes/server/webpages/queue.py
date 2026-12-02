@@ -10,7 +10,7 @@ from .shell import _shell
 # -- Queue --------------------------------------------------------------------------------------------------------
 
 _QUEUE_JS = r"""
-var Q = {fetchedAt: 0, timer: null, busy: false};
+var Q = {fetchedAt: 0, timer: null, busy: false, older: [], olderMore: null, loadingMore: false};
 function $(id) { return document.getElementById(id); }
 function qDur(sec) {
   sec = Math.max(0, Math.round(sec || 0));
@@ -61,9 +61,19 @@ function qRow(r) {
   return '<tr><td class="q-meeting">' + qMeeting(r) + '</td><td>' + qStep(r) + '</td><td>' + qStatus(r) + why + '</td>'
     + '<td>' + escapeHtml(r.where || '') + '</td><td class="q-progress">' + qProgress(r) + '</td><td class="qtime">' + qSince(r) + '</td></tr>';
 }
-function failureRow(r) {
-  return '<tr><td class="q-meeting">' + qMeeting(r) + '</td><td>' + qStep(r) + '</td><td>' + badge('error', 'Failed') + '</td>'
-    + '<td class="qerr">' + escapeHtml(r.error || 'No reason recorded') + '</td><td>' + (r.failed_at ? escapeHtml(agoText(r.failed_at)) : '') + '</td></tr>';
+function qWhen(ts) {
+  if (!ts) return '&mdash;';
+  var d = new Date(ts * 1000), now = new Date();
+  var time = d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  if (d.toDateString() === now.toDateString()) return escapeHtml(time);
+  return escapeHtml(d.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ', ' + time);
+}
+function historyRow(r) {
+  var cls = r.status === 'done' ? 'done' : (r.status === 'failed' ? 'error' : 'none');
+  var err = r.status === 'failed' ? '<span class="qsub qerr">' + escapeHtml(r.error || 'No reason recorded') + '</span>' : '';
+  return '<tr><td class="q-meeting">' + qMeeting(r) + '</td><td>' + qStep(r) + '</td><td>' + badge(cls, r.status_label || r.status || '') + err + '</td>'
+    + '<td>' + escapeHtml(r.where || '') + '</td><td class="qtime">' + qWhen(r.finished_at) + '</td>'
+    + '<td class="qtime">' + (r.duration_seconds == null ? '&mdash;' : escapeHtml(qDur(r.duration_seconds))) + '</td></tr>';
 }
 function helperRow(h) {
   var st = gpuHelperStatus(h), busy = h.online && h.state === 'busy';
@@ -73,7 +83,7 @@ function helperRow(h) {
 }
 function renderQueue(d) {
   Q.fetchedAt = Date.now();
-  var jobs = (d.running || []).concat(d.waiting || []), fails = d.failures || [], helpers = d.helpers || [];
+  var jobs = (d.running || []).concat(d.waiting || []), helpers = d.helpers || [];
   $('q-count').textContent = jobs.length ? '(' + jobs.length + ')' : '';
   $('q-jobs-wrap').hidden = !jobs.length; $('q-empty').hidden = jobs.length > 0;
   $('q-jobs').innerHTML = jobs.map(qRow).join('');
@@ -82,9 +92,14 @@ function renderQueue(d) {
   $('q-helper-count').textContent = helpers.length ? '(' + helpers.length + ')' : '';
   $('q-helper-wrap').hidden = !helpers.length; $('q-helper-empty').hidden = helpers.length > 0;
   $('q-helpers').innerHTML = helpers.map(helperRow).join('');
-  $('q-fail-wrap').hidden = !fails.length;
-  $('q-fail-count').textContent = fails.length ? '(' + fails.length + ')' : '';
-  $('q-fail').innerHTML = fails.map(failureRow).join('');
+  var hist = (d.history || []).slice(), seen = {};
+  hist.forEach(function (r) { seen[r.id] = 1; });
+  Q.older.forEach(function (r) { if (!seen[r.id]) { seen[r.id] = 1; hist.push(r); } });
+  Q.last = hist.length ? hist[hist.length - 1].finished_at : null;
+  Q.more = Q.olderMore === null ? !!d.history_more : Q.olderMore;
+  $('q-hist-wrap').hidden = !hist.length; $('q-hist-empty').hidden = hist.length > 0;
+  $('q-hist').innerHTML = hist.map(historyRow).join('');
+  $('q-hist-more').hidden = !Q.more;
   $('queue-error').hidden = true;
   $('queue-page').setAttribute('aria-busy', 'false');
   qTick();
@@ -98,12 +113,26 @@ function qLoad() {
     return r.json();
   }).then(renderQueue).catch(function () { $('queue-error').hidden = false; }).then(function () { Q.busy = false; });
 }
+function qMore() {
+  if (Q.loadingMore || !Q.last) return;
+  Q.loadingMore = true;
+  fetch('/v1/queue/history?limit=50&before=' + encodeURIComponent(Q.last), {credentials: 'same-origin'}).then(function (r) {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(function (d) {
+    Q.older = Q.older.concat(d.history || []); Q.olderMore = !!d.more;
+    $('q-hist').insertAdjacentHTML('beforeend', (d.history || []).map(historyRow).join(''));
+    Q.last = Q.older.length ? Q.older[Q.older.length - 1].finished_at : Q.last;
+    $('q-hist-more').hidden = !Q.olderMore;
+  }).catch(function () { $('queue-error').hidden = false; }).then(function () { Q.loadingMore = false; });
+}
 function qSchedule() {
   if (Q.timer) clearTimeout(Q.timer);
   Q.timer = setTimeout(function () { (document.hidden ? Promise.resolve() : qLoad()).then(qSchedule); }, 3000);
 }
 function qInit() {
   $('queue-retry').addEventListener('click', qLoad);
+  $('q-hist-more').addEventListener('click', qMore);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) qLoad(); });
   setInterval(qTick, 1000);
   qLoad().then(qSchedule);
@@ -114,7 +143,7 @@ qInit();
 
 def render_queue_page(settings, *, token_configured: bool) -> str:
     """Queue: one table of the work running and waiting (in ingestion order: Transcribe, Identify speakers, Generate
-    notes), the GPU helpers and recent failures.
+    notes), the history of finished work and the GPU helpers.
 
     Rendered client-side from ``GET /v1/queue`` (polled every few seconds while visible). It has no settings of its
     own: where and when work runs is set under Settings > GPU helpers, the steps under Settings > Ingestion.
@@ -140,6 +169,19 @@ def render_queue_page(settings, *, token_configured: bool) -> str:
   <p class="help qempty" id="q-empty">Nothing is running or waiting.</p>
 </section>
 
+<section class="qsect" aria-labelledby="q-hist-heading">
+  <h2 class="sect-sub" id="q-hist-heading">History</h2>
+  <p class="help">Work that finished in the last 7 days, newest first. A job replaced by a newer one is not listed.</p>
+  <div class="table-wrap qtable" id="q-hist-wrap" hidden>
+    <table>
+      <thead><tr><th scope="col">Meeting</th><th scope="col">Step</th><th scope="col">Result</th><th scope="col">Where</th><th scope="col">Finished</th><th scope="col">Took</th></tr></thead>
+      <tbody id="q-hist"></tbody>
+    </table>
+  </div>
+  <p class="help qempty" id="q-hist-empty">Nothing has finished in the last 7 days.</p>
+  <button type="button" class="btn secondary" id="q-hist-more" hidden>Show more</button>
+</section>
+
 <section class="qsect" aria-labelledby="q-helper-heading">
   <h2 class="sect-sub" id="q-helper-heading">GPU helpers <span class="count" id="q-helper-count"></span></h2>
   <div class="table-wrap qtable" id="q-helper-wrap" hidden>
@@ -149,17 +191,6 @@ def render_queue_page(settings, *, token_configured: bool) -> str:
     </table>
   </div>
   <p class="help qempty" id="q-helper-empty">No GPU helpers are connected. <a href="/settings#gpu-helpers-heading">Set up a helper in Settings</a>.</p>
-</section>
-
-<section class="qsect qfail" id="q-fail-wrap" aria-labelledby="q-fail-heading" hidden>
-  <h2 class="sect-sub" id="q-fail-heading">Recent failures <span class="count" id="q-fail-count"></span></h2>
-  <p class="help">Jobs that failed in the last 24 hours. A job replaced by a newer one is not listed.</p>
-  <div class="table-wrap qtable">
-    <table>
-      <thead><tr><th scope="col">Meeting</th><th scope="col">Step</th><th scope="col">Status</th><th scope="col">Reason</th><th scope="col">When</th></tr></thead>
-      <tbody id="q-fail"></tbody>
-    </table>
-  </div>
 </section>
 </div>
 <script>

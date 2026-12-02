@@ -744,9 +744,18 @@ with `reason`, `waited_seconds`, `lane` (`helper`, `server`, `notes`) and `posit
 side: a helper claims transcriptions before speakers-only jobs, oldest offer first; this server's worker and the notes
 worker are first in first out; between lanes the list is only ordered by what is likely to start first (`order_hint`).
 `helpers` is the same data as `GET /settings/gpu-helpers`, `failures` the jobs in error in the last 24 hours (not
-superseded), and `settings` a summary. The page shows three tables: the jobs (running first, then waiting in lane
-order; columns Meeting, Step, Status, Where, Progress, Time), the GPU helpers (Name, GPU, State, Current job) and
-recent failures. It has no settings form: one line links to Settings > GPU helpers, where the wait for a helper,
+superseded), `history` the finished work of the last 7 days, newest first, at most 50 rows (`history_more` is true
+when there are more), and `settings` a summary. Each `history` row has the usual `id`, `session_id`, `title`, `board`,
+`kind_label`, `pipeline_step` and `where` (with the helper's name when a GPU helper ran it), plus `type` (`job` or
+`notes`), `finished_at`, `duration_seconds` (start to finish, null when unknown), `status` (`done`, `failed`,
+`cancelled`, or the job's own end state) with `status_label`, and for `failed` the trimmed `error`. It covers
+transcription, speakers-only and notes work (a meeting's newest notes only); superseded jobs and meetings in Recently
+deleted are left out. `GET /v1/queue/history?before=<unix time>&limit=50` (token; `limit` 1 to 200) returns
+`{"history": [...], "more": bool}` for work that finished before `before`, with no 7-day limit: the page's **Show
+more**. The page shows three tables: the jobs (running first, then waiting in lane
+order; columns Meeting, Step, Status, Where, Progress, Time), History directly below them (columns Meeting, Step,
+Result, Where, Finished, Took; a failed row shows its error under the red Failed pill; today's rows show the time
+only; it replaced the old Recent failures table) and the GPU helpers (Name, GPU, State, Current job). It has no settings form: one line links to Settings > GPU helpers, where the wait for a helper,
 **Never transcribe on this server**, Speaker labels without a helper and the in-person wait live (they save with the
 Settings form, or through `PUT /v1/settings`: wait for a helper 5 s or more, in-person wait 0 to 60 min).
 

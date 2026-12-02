@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS review_statuses (
     status TEXT NOT NULL,
     created REAL NOT NULL,
     template_id TEXT,
-    template_name TEXT
+    template_name TEXT,
+    updated REAL
 )
 """
 
@@ -158,6 +159,9 @@ class Index:
         for name in ("template_id", "template_name"):
             if review_columns and name not in review_columns:
                 self._conn.execute(f"ALTER TABLE review_statuses ADD COLUMN {name} TEXT")
+        if review_columns and "updated" not in review_columns:
+            # When the review last changed (NULL on rows from older releases; the Queue history falls back to created).
+            self._conn.execute("ALTER TABLE review_statuses ADD COLUMN updated REAL")
 
     def _ensure_transcript_table(self) -> bool:
         """Create the transcript-text table, preferring FTS5 full-text search.
@@ -547,6 +551,39 @@ class Index:
         with self._lock:
             return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
 
+    def finished_jobs(self, *, before: Optional[tuple] = None, since: Optional[float] = None, limit: int = 100) -> List[dict]:
+        """Jobs in any state but queued/running (done, error, cancelled, ...), newest first by ``updated``.
+        ``before`` = ``(updated, job_id)`` of the last row already seen; ``since`` drops rows older than that time."""
+        sql = "SELECT * FROM jobs WHERE state IS NOT NULL AND state NOT IN ('queued', 'running')"
+        args: list = []
+        if since is not None:
+            sql += " AND updated >= ?"
+            args.append(float(since))
+        if before is not None:
+            sql += " AND (updated < ? OR (updated = ? AND job_id < ?))"
+            args += [float(before[0]), float(before[0]), str(before[1])]
+        sql += " ORDER BY updated DESC, job_id DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def finished_reviews(self, *, before: Optional[tuple] = None, since: Optional[float] = None, limit: int = 100) -> List[dict]:
+        """Each meeting's newest review that is not queued/running, newest first by ``finished`` (``updated``, or
+        ``created`` for rows an older release wrote). ``before`` = ``(finished, review_id)``."""
+        sql = ("SELECT *, COALESCE(updated, created) AS finished FROM review_statuses "
+               "WHERE status NOT IN ('queued', 'running')")
+        args: list = []
+        if since is not None:
+            sql += " AND COALESCE(updated, created) >= ?"
+            args.append(float(since))
+        if before is not None:
+            sql += (" AND (COALESCE(updated, created) < ? OR (COALESCE(updated, created) = ? AND review_id < ?))")
+            args += [float(before[0]), float(before[0]), str(before[1])]
+        sql += " ORDER BY finished DESC, review_id DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
     def reviews_in_statuses(self, statuses) -> List[dict]:
         """Each session's newest review whose status is one of ``statuses``, oldest first."""
         statuses = list(statuses)
@@ -564,6 +601,7 @@ class Index:
     def upsert_review_status(
         self, *, session_id: str, review_id: str, status: str, created: float,
         template_id: Optional[str] = None, template_name: Optional[str] = None,
+        updated: Optional[float] = None,
     ) -> None:
         """Record a review lifecycle state if it is this session's newest.
 
@@ -574,18 +612,19 @@ class Index:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO review_statuses (session_id, review_id, status, created, template_id, template_name)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO review_statuses (session_id, review_id, status, created, template_id, template_name, updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     review_id=excluded.review_id,
                     status=excluded.status,
                     created=excluded.created,
                     template_id=excluded.template_id,
-                    template_name=excluded.template_name
+                    template_name=excluded.template_name,
+                    updated=excluded.updated
                 WHERE review_statuses.review_id=excluded.review_id
                    OR excluded.created >= review_statuses.created
                 """,
-                (session_id, review_id, status, created, template_id or None, template_name or None),
+                (session_id, review_id, status, created, template_id or None, template_name or None, updated),
             )
             self._conn.commit()
 

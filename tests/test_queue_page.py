@@ -238,6 +238,124 @@ def test_recent_failures_exclude_superseded_and_old_ones(store):
     assert data["running"] == [] and data["waiting"] == []
 
 
+# -- history ---------------------------------------------------------------------------------------------------
+
+DAY = 24 * 3600
+
+
+def finish(store, job_id, when, state=None):
+    """Pin when a job ended in the index (its ``updated`` time), optionally changing its state."""
+    row = [r for r in store.index.jobs_for_session(store.read_job(job_id)["session_id"]) if r["job_id"] == job_id][0]
+    store.index.upsert_job(job_id=job_id, session_id=row["session_id"], state=state or row["state"],
+                           progress=row["progress"], error=row["error"], created=row["created"], updated=when)
+
+
+def finish_review(store, sid, when, *, fail=None):
+    review = store.create_review(sid)
+    store.claim_next_review()
+    if fail:
+        store.fail_review(review["review_id"], fail)
+    else:
+        store.complete_review(review["review_id"], {"summary": "x"})
+    store.index.upsert_review_status(session_id=sid, review_id=review["review_id"],
+                                     status="error" if fail else "done", created=review["created"], updated=when)
+    return review["review_id"]
+
+
+def test_history_lists_every_end_state_newest_first(store):
+    for sid in "abcde":
+        session(store, sid)
+    make_done_transcript(store, "e")
+    done = job(store, "a", state=wire.JobState.DONE, started_at=NOW - 400)
+    failed = job(store, "b", state=wire.JobState.ERROR, error="x" * 300)
+    cancelled = job(store, "c", state=wire.JobState.RUNNING)
+    finish(store, done, NOW - 100)
+    finish(store, failed, NOW - 300)
+    finish(store, cancelled, NOW - 200, state="cancelled")
+    notes = finish_review(store, "e", NOW - 50)
+    rows = build(store)["history"]
+    # the transcript fixture job of "e" finished too (done, "now"); the rest are in the order they ended
+    mine = [r for r in rows if r["id"] in (done, failed, cancelled, notes)]
+    assert ids(mine) == [notes, done, cancelled, failed]
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[done]["status"] == "done" and by_id[done]["status_label"] == "Done"
+    assert by_id[done]["duration_seconds"] == 300 and by_id[done]["finished_at"] == NOW - 100
+    assert by_id[done]["where"] == "This server" and by_id[done]["pipeline_step"] == "Transcribe"
+    assert by_id[failed]["status"] == "failed" and by_id[failed]["status_label"] == "Failed"
+    assert by_id[failed]["error"] == "x" * 240 and by_id[failed]["duration_seconds"] is None
+    assert by_id[cancelled]["status"] == "cancelled" and by_id[cancelled]["status_label"] == "Cancelled"
+    assert by_id[notes]["type"] == "notes" and by_id[notes]["pipeline_step"] == "Generate notes"
+    assert by_id[notes]["status_label"] == "Done" and "error" not in by_id[notes]
+    assert {"title", "board", "session_id", "kind_label", "where", "finished_at"} <= set(by_id[done])
+
+
+def test_history_shows_failed_notes_helper_name_and_speakers_jobs(store):
+    for sid in "abc":
+        session(store, sid)
+    make_done_transcript(store, "a")
+    bad = finish_review(store, "a", NOW - 10, fail="the AI login expired")
+    helped = job(store, "b", state=wire.JobState.DONE,
+                 compute={"status": "done", "helper_name": "Desk PC", "claimed_at": NOW - 90})
+    finish(store, helped, NOW - 30)
+    spk = job(store, "c", state=wire.JobState.DONE, kind=store_mod.JOB_KIND_SPEAKERS)
+    finish(store, spk, NOW - 40)
+    by_id = {r["id"]: r for r in build(store)["history"]}
+    assert by_id[bad]["status"] == "failed" and by_id[bad]["error"] == "the AI login expired"
+    assert by_id[helped]["where"] == "GPU helper Desk PC" and by_id[helped]["duration_seconds"] == 60
+    assert by_id[spk]["kind_label"] == "Find speakers" and by_id[spk]["pipeline_step"] == "Identify speakers"
+
+
+def test_history_skips_superseded_trashed_and_old_work(store):
+    for sid in "abcde":
+        session(store, sid)
+    keep = job(store, "a", state=wire.JobState.DONE)
+    sup_error = job(store, "b", state=wire.JobState.ERROR, error=store_mod.JOB_SUPERSEDED_ERROR)
+    sup_flag = job(store, "c", state=wire.JobState.ERROR, error="boom", superseded=True)
+    gone = job(store, "d", state=wire.JobState.DONE)
+    old = job(store, "e", state=wire.JobState.DONE)
+    for j in (keep, sup_error, sup_flag, gone):
+        finish(store, j, NOW - 60)
+    finish(store, old, NOW - 8 * DAY)
+    store.trash_session("d")
+    assert ids(build(store)["history"]) == [keep]
+
+
+def test_history_is_capped_and_pages_with_before(client, store):
+    session(store, "a")
+    created = [job(store, "a", state=wire.JobState.DONE) for _ in range(53)]
+    for i, j in enumerate(created):
+        finish(store, j, NOW - 100 - i)  # created[0] is the newest
+    data = build(store)
+    assert ids(data["history"]) == created[:50] and data["history_more"] is True
+    page = queue_view.history_page(store, settings=settings_mod.load_settings(store.root), now=NOW,
+                                   before=data["history"][-1]["finished_at"], limit=50, window=None)
+    assert ids(page["history"]) == created[50:] and page["more"] is False
+    # the route does the same, without the 7-day window
+    finish(store, created[52], NOW - 30 * DAY)
+    resp = client.get("/v1/queue/history", params={"before": NOW - 100 - 49, "limit": 50})
+    assert resp.status_code == 200
+    assert ids(resp.json()["history"]) == created[50:] and resp.json()["more"] is False
+    assert len(client.get("/v1/queue/history", params={"limit": 5}).json()["history"]) == 5
+
+
+def test_history_route_needs_the_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEETING_NOTES_TOKEN", "queue-token")
+    client = TestClient(create_app(transcriber_factory=lambda **_kw: None, data_root=str(tmp_path / "data")))
+    assert client.get("/v1/queue/history").status_code == 401
+    assert client.get("/v1/queue/history", headers={"Authorization": "Bearer queue-token"}).json() == {
+        "history": [], "more": False}
+
+
+def test_failures_key_is_unchanged_by_history(store):
+    session(store, "a")
+    failed = job(store, "a", state=wire.JobState.ERROR, error="GPU ran out of memory")
+    data = build(store)
+    (row,) = data["failures"]
+    assert row["id"] == failed and row["error"] == "GPU ran out of memory" and row["status"] == "failed"
+    assert {"failed_at", "since", "status_label", "title", "kind_label"} <= set(row)
+    assert ids(data["history"]) == [failed]
+
+
 # -- API and page ----------------------------------------------------------------------------------------------
 
 
@@ -249,7 +367,7 @@ def test_api_returns_the_view_with_helpers(client, store):
     data = client.get("/v1/queue").json()
     assert [r["title"] for r in data["running"]] == ["Standup"]
     assert [h["name"] for h in data["helpers"]] == ["Desk PC"]
-    assert {"waiting", "failures", "settings", "order_hint"} <= set(data)
+    assert {"waiting", "failures", "settings", "order_hint", "history", "history_more"} <= set(data)
 
 
 def test_api_and_page_need_the_token(tmp_path, monkeypatch):
@@ -275,10 +393,12 @@ def test_page_has_nav_item_and_is_a_table_without_settings(client):
     assert "Queue settings are in" in html_text and 'href="/settings#gpu-helpers-heading"' in html_text
     # jobs, helpers and failures are tables (the existing .table-wrap pattern keeps phones from scrolling the page)
     assert html_text.count('class="table-wrap qtable"') == 3
-    for column in ("Meeting", "Step", "Status", "Where", "Progress", "Time", "Name", "GPU", "State", "Current job", "Reason"):
+    for column in ("Meeting", "Step", "Status", "Where", "Progress", "Time", "Name", "GPU", "State", "Current job", "Result", "Finished", "Took"):
         assert f'<th scope="col">{column}</th>' in html_text, column
-    assert 'id="q-jobs"' in html_text and 'id="q-helpers"' in html_text and 'id="q-fail"' in html_text
+    assert 'id="q-jobs"' in html_text and 'id="q-helpers"' in html_text and 'id="q-hist"' in html_text
     assert "Nothing is running or waiting." in html_text
+    assert "Nothing has finished in the last 7 days." in html_text and "Recent failures" not in html_text
+    assert html_text.index('id="q-jobs"') < html_text.index('id="q-hist"')
 
 
 def test_rows_carry_the_chart_wording_status_and_time(store):
