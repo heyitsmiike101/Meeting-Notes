@@ -3,7 +3,8 @@
 Notable changes per release, newest first. Versions are the packaged client and
 server version (`meeting_notes/__init__.py`). Earlier history is in git.
 
-## Unreleased
+## 0.9.1
+- Supported recorders are now 0.8.6 to 0.9.1.
 - Server: **the Queue page has a History table** below the work in the queue: everything that finished in the last 7
   days (transcriptions, speaker labels and meeting notes), newest first, with when it finished, how long it took and
   how it ended (Done, Failed with the reason, or Cancelled). **Show more** loads older rows. It replaces the "Recent
