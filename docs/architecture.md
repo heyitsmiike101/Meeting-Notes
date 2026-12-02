@@ -145,6 +145,17 @@ meeting_notes/
 docker/                Dockerfile, compose
 ```
 
+## The desktop client's compact view
+
+Compact view (``client/ui/compact_bar.py``) is a frameless, always-on-top bar docked to the top edge of a screen. It
+owns no recording state: ``MainWindow._sync_compact_bar`` pushes the state, meeting name, people count, note types,
+live partials and info row into it on the window's own tick, and the window handles its signals (Start / Stop, mute,
+note type, notes, expand) with the handlers the window, the macOS menu-bar icon and remote control already use. The
+layout rules are plain functions (``bar_width``, ``snap_heights`` / ``snap_state``, ``dock_position``,
+``place_bar``, ``live_visible``) so they test without a display. Height state, screen name and x offset are kept in
+the client's ``ui_state`` (``bar_state``, ``bar_screen``, ``bar_x``); the Notes button opens the existing
+``ScratchpadPopout`` below the bar. It is a desktop-client surface only: nothing on the wire changed.
+
 ## The web UI, the session index, and settings
 
 The server also serves the product's primary management UI from the same

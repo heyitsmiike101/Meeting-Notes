@@ -603,7 +603,7 @@ def test_the_notes_popout_size_is_remembered(window):
     window._leave_compact(persist=False)
 
 
-def test_compact_bar_notes_button_opens_the_window_beside_the_bar(window):
+def test_compact_bar_notes_button_opens_the_window_below_the_bar(window):
     window.enter_compact_mode(persist=False)
     bar = window._compact_bar
     assert bar.notes_button.toolTip() == "Your notes"
@@ -611,7 +611,7 @@ def test_compact_bar_notes_button_opens_the_window_beside_the_bar(window):
     popout = window._scratchpad_popout
     assert popout is not None and popout.isVisible() and bar.notes_button.isChecked()
     assert popout.view.editor.document() is window.scratchpad.document  # the same text as the window's pane
-    assert popout.frameGeometry().right() < bar.frameGeometry().left() + 1
+    assert popout.frameGeometry().top() > bar.frameGeometry().bottom()  # below the bar, its own movable window
     bar.notes_button.click()
     assert not popout.isVisible() and not bar.notes_button.isChecked()
     bar.notes_button.click()
