@@ -164,6 +164,14 @@ def _speaker_off(p: QPainter) -> None:
     _slash(p)
 
 
+def _people(p: QPainter) -> None:
+    """Two heads and their shoulders: how many people are in the meeting."""
+    p.drawEllipse(QRectF(5.8, 4.8, 6.4, 6.4))
+    p.drawArc(QRectF(3.5, 14.0, 11.0, 11.0), 0, 180 * 16)
+    p.drawArc(QRectF(13.2, 5.4, 5.6, 5.6), 100 * 16, -200 * 16)
+    p.drawArc(QRectF(15.0, 14.2, 7.0, 9.0), 0, 90 * 16)
+
+
 def _compact(p: QPainter) -> None:
     """A window with a slim bar docked on its right: shrink to the bar."""
     p.drawRoundedRect(QRectF(3.5, 5, 17, 14), 2.2, 2.2)
@@ -273,6 +281,7 @@ _DRAWERS: Dict[str, Callable[[QPainter], None]] = {
     "mic-off": _mic_off,
     "speaker": _speaker,
     "speaker-off": _speaker_off,
+    "people": _people,
     "compact": _compact,
     "expand": _expand,
     "notes": _notes,

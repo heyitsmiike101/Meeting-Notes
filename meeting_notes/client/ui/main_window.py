@@ -416,7 +416,7 @@ class MainWindow(QWidget):
         self.more_button.setFocusPolicy(Qt.StrongFocus)
         self.more_button.setCursor(Qt.PointingHandCursor)
 
-        # Compact view: shrink to a slim bar on the right edge (status, meters, mute).
+        # Compact view: shrink to a slim bar docked to the top of a screen (meeting, Start / Stop, meters, notes).
         self.compact_button = QToolButton()
         self.compact_button.setObjectName("more")  # same quiet icon-button look as More
         self.compact_button.setIconSize(icon_size(20))
@@ -431,7 +431,7 @@ class MainWindow(QWidget):
 
         # The notes scratchpad ("Your notes"): free text and links for the meeting, saved as you type and sent with
         # the recording. The window shows it under the recorder card; in compact view the bar's notes button opens the
-        # same text in a small window beside the bar.
+        # same text in a small window below the bar.
         self.scratchpad = ScratchpadModel(self._save_scratchpad, self)
         try:
             self.scratchpad.set_text(scratchpad_store.load_draft())
@@ -2688,9 +2688,16 @@ class MainWindow(QWidget):
             bar.expand_requested.connect(self._bring_to_front)
             bar.mute_requested.connect(self._compact_mute)
             bar.notes_requested.connect(self._toggle_notes_popout)
-            bar.position_changed.connect(lambda y: self._save_compact_state(compact_y=round(float(y), 4)))
+            bar.record_requested.connect(self._tray_record)  # the window's record button, one code path
+            bar.note_type_selected.connect(self._compact_note_type)
+            bar.layout_changed.connect(self._remember_bar_layout)
             self._compact_bar = bar
         return self._compact_bar
+
+    def _remember_bar_layout(self, layout: dict) -> None:
+        self._save_compact_state(
+            bar_state=layout.get("state"), bar_screen=layout.get("screen"), bar_x=layout.get("x")
+        )
 
     @staticmethod
     def _save_compact_state(**changes) -> None:
@@ -2700,13 +2707,13 @@ class MainWindow(QWidget):
             log.debug("could not save the compact view state", exc_info=True)
 
     def enter_compact_mode(self, *, persist: bool = True) -> None:
-        """Hide the window and show the slim right-edge bar on the screen the window was on."""
+        """Hide the window and show the top bar: on the screen and at the height it last had, else centred on the
+        primary screen."""
         bar = self._ensure_compact_bar()
         state = config_mod.ui_state()
-        screen = self.screen() if self.isVisible() else None
-        bar.dock(screen, state.get("compact_y", bar.y_fraction))
+        bar.restore(state.get("bar_state"), state.get("bar_screen"), state.get("bar_x"))
         self._compact_active = True
-        self._sync_compact_bar()
+        self._sync_compact_bar(force=True)
         bar.show()
         bar.raise_()
         self.hide()
@@ -2883,7 +2890,7 @@ class MainWindow(QWidget):
                 button.setCursor(cursor)
 
     def _toggle_notes_popout(self) -> None:
-        """The compact bar's notes button: the scratchpad in a small window beside the bar."""
+        """The top bar's Notes button: the scratchpad in its own window, opened below the bar and movable."""
         bar = self._compact_bar
         popout = self._scratchpad_popout
         if popout is not None and popout.isVisible():
@@ -2896,7 +2903,7 @@ class MainWindow(QWidget):
             popout = self._scratchpad_popout = ScratchpadPopout(self.scratchpad)
             popout.hidden_by_user.connect(self._on_notes_popout_hidden)
         if bar is not None:
-            popout.dock_beside(bar.frameGeometry(), bar.screen())
+            popout.dock_below(bar.frameGeometry(), bar.screen())
             bar.set_notes_open(True)
         popout.show()
         popout.raise_()
@@ -2922,18 +2929,94 @@ class MainWindow(QWidget):
             return "recording"
         return "idle"
 
-    def _sync_compact_bar(self) -> None:
+    def _compact_note_type(self, note_type_id: str) -> None:
+        """The bar's note type picker: the window's own picker does the work, so there is one code path."""
+        index = self.note_type_combo.findData(note_type_id)
+        if index >= 0 and index != self.note_type_combo.currentIndex():
+            self.note_type_combo.setCurrentIndex(index)  # -> _on_note_type_changed
+        self._sync_compact_bar(force=True)
+
+    def _people_text(self) -> str:
+        count = self._people_value()
+        if count is None:
+            return "Auto"
+        return f"{count} {'person' if count == 1 else 'people'}"
+
+    def _queue_summary(self) -> str:
+        """One short phrase for the bar's Queue cell: what is still uploading or being transcribed."""
+        try:
+            q = self.controller.queue_status()
+            waiting = int(self.controller.queue_awaiting_transcript())
+        except Exception:  # noqa: BLE001 - never break the tick
+            return "-"
+        uploading = max(0, int(q.get("pending") or 0) - waiting)
+        bits = []
+        if uploading:
+            bits.append(f"{uploading} uploading")
+        if waiting:
+            bits.append(f"{waiting} transcribing")
+        if q.get("failed"):
+            bits.append(f"{q['failed']} failed")
+        return ", ".join(bits) or "Idle"
+
+    def _transcription_summary(self, partials: List[dict], elapsed: float) -> str:
+        """How the live preview is doing: its link to the server and how far behind the speech it is."""
+        if self.controller.state != RECORDING:
+            return "-"
+        stream = self.controller.stream_state()
+        if stream != "connected":
+            return {
+                "connecting": "Connecting to the server",
+                "disconnected": "Server unreachable, recording locally",
+                "off": "Live preview off",
+            }.get(stream, stream or "-")
+        ends = [float(p.get("end") or 0.0) for p in partials[-8:] if isinstance(p, dict)]
+        if not ends:
+            return "Connected"
+        lag = max(0, round(elapsed - max(ends)))
+        return f"Connected, {lag} s behind" if lag >= 1 else "Connected, keeping up"
+
+    def _sync_compact_bar(self, force: bool = False) -> None:
         bar = self._compact_bar
         if bar is None or not self._compact_active:
             return
         state = self._bar_state()
         buttons = {"mic": self.mute_mic_button, "system": self.mute_system_button}
+        elapsed = self.controller.elapsed if state == "recording" else 0.0
         bar.update_state(
             state,
-            self.controller.elapsed if state == "recording" else 0.0,
+            elapsed,
             self._last_levels,
             {t: b.isChecked() for t, b in buttons.items()},
             {t: b.isEnabled() for t, b in buttons.items()},
+            record_enabled=self.record_button.isEnabled(),
+        )
+        combo = self.note_type_combo
+        types = [(str(combo.itemData(i) or ""), combo.itemText(i)) for i in range(combo.count())]
+        bar.update_header(
+            self.name_edit.text(), self._people_text(), types, str(combo.currentData() or "")
+        )
+        try:
+            partials = list(self.controller.partials()) if state != "idle" else []
+        except Exception:  # noqa: BLE001 - a preview must never break the tick
+            partials = []
+        bar.update_transcript(partials)
+        if bar.height_state == "single" and not force:
+            return  # the info row only shows on the taller bars
+        speakers = []
+        for item in partials:
+            who = str(item.get("speaker") or "").strip()
+            if who and who not in speakers:
+                speakers.append(who)
+        started = ""
+        if state == "recording":
+            started = (datetime.now() - timedelta(seconds=elapsed)).strftime("%I:%M %p").lstrip("0")
+        bar.update_info(
+            started=started,
+            speakers=", ".join(speakers),
+            transcription=self._transcription_summary(partials, elapsed),
+            queue=self._queue_summary(),
+            note_type=combo.currentText() if combo.count() else "",
         )
 
     # -- menu-bar icon (macOS) -------------------------------------------------------
@@ -2953,7 +3036,7 @@ class MainWindow(QWidget):
         tray.show()
 
     def _tray_record(self) -> None:
-        """Start or Stop from the menu bar: the window's record button does it, so there is one code path."""
+        """Start or Stop from the menu bar or the top bar: the window's record button does it, so there is one code path."""
         if self.record_button.isEnabled():
             self.record_button.click()
         self._sync_recorder_tray()

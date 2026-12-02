@@ -307,8 +307,23 @@ links hint under the editor), then the live preview folded to its last two lines
 choice is remembered). In the live preview your lines are in the accent colour and theirs in the text colour, as on
 the server's live previews. The header bar is slim (the buttons' own padding, nothing more).
 
+**Compact view (the top bar).** The Compact button replaces the window with a slim always-on-top bar docked to the
+top edge of a screen (about 62 % of the screen's width, 820 to 1200 px). One line, left to right: the meeting name,
+the people count, the note type (the same choices as the window), Start / Stop, the microphone and meeting-audio
+icons (click to mute) with their level meters, a dot and the elapsed time (a grey dot and "Idle" when not
+recording), a Notes button, and the latest live-transcript line (speaker and words; it hides when the bar is too
+narrow for it). A grip at the bottom edge, shown while the pointer is over the bar, drags the bar taller; on release
+it snaps to the nearest of three heights: the single line; a medium bar with a row of meeting info (started time,
+speakers heard, live-preview link and how far behind it is, queue, note type) and about six transcript lines; or a
+full bar, about 65 % of the screen high, with the scrolling transcript (it follows the newest line until you scroll
+up). Dragging up snaps back. Drag the bar's body to slide it along the top edge, and onto the top edge of any other
+monitor; it always stays docked to the top of the screen it is on. Double-click it, press Escape, or choose "Open the
+full window" from its right-click menu to bring the window back. The height, the screen and the position are
+remembered across restarts (a screen that is gone means the primary screen, centred). The Notes button opens the notes
+as a separate window below the bar, which you can move anywhere; the button shows as on while it is open.
+
 **Your notes (notes scratchpad).** The window always shows "Your notes" under the recording card, taking the free
-height; in compact view the bar's notes button opens it in a small window beside the bar. Resize the compact-view
+height; in compact view the bar's Notes button opens it in a small window below the bar. Resize that
 window like any other; its size is remembered for the next time. Type links and notes during the meeting: the text is saved after every pause in typing to
 `scratchpad.md` in the recording's folder (before you press Start, to `~/.meeting-notes/scratchpad-draft.md`, which
 the next recording takes over), and Ctrl+click (Cmd+click on macOS) opens a link while editing. The pane is a

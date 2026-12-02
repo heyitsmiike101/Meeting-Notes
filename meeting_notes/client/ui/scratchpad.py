@@ -9,7 +9,7 @@ plain click has to place the caret.
 
 One :class:`ScratchpadModel` owns the text (a shared ``QTextDocument``) and the saving; any number of
 :class:`ScratchpadView` widgets show it: one in the main window's notes view and one in the
-:class:`ScratchpadPopout` that opens beside the compact bar. Saving goes through ``RecordingController.save_scratchpad``
+:class:`ScratchpadPopout` that opens below the top bar. Saving goes through ``RecordingController.save_scratchpad``
 (the session folder while recording, else a draft the next recording takes over).
 
 The popout is an ordinary resizable window that remembers its size between runs in the config's ``ui_state``
@@ -331,7 +331,7 @@ class ScratchpadView(QFrame):
 
 
 class ScratchpadPopout(QWidget):
-    """The scratchpad as its own small always-on-top window, docked to the left of the compact bar.
+    """The scratchpad as its own small always-on-top window, opened below the top bar and movable anywhere.
 
     It opens at the size it had last time (``notes_popout_size`` in the saved UI state) and remembers a resize once
     the drag has settled.
@@ -378,15 +378,15 @@ class ScratchpadPopout(QWidget):
         super().closeEvent(event)
         self.hidden_by_user.emit()
 
-    def dock_beside(self, anchor: QRect, screen=None) -> None:
-        """Place the window just left of ``anchor`` (the compact bar), vertically centred on it, inside the screen."""
+    def dock_below(self, anchor: QRect, screen=None) -> None:
+        """Place the window just under ``anchor`` (the top bar), at its right end, inside the screen. The window is an
+        ordinary movable one: this is only where it first appears."""
         screen = screen or QGuiApplication.screenAt(anchor.center()) or QGuiApplication.primaryScreen()
         area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1040)
         frame = self.frameGeometry()
         width, height = max(frame.width(), self.width()), max(frame.height(), self.height())
-        x = anchor.left() - POPOUT_GAP - width
-        y = anchor.center().y() - height // 2
+        x = anchor.right() + 1 - width
+        y = anchor.bottom() + 1 + POPOUT_GAP
         x = max(area.left(), min(x, area.right() + 1 - width))
         y = max(area.top(), min(y, area.bottom() + 1 - height))
         self.move(x, y)
-

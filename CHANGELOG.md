@@ -3,6 +3,17 @@
 Notable changes per release, newest first. Versions are the packaged client and
 server version (`meeting_notes/__init__.py`). Earlier history is in git.
 
+## Unreleased
+- Client: **compact view is now a top bar.** The slim bar on the right edge is replaced by an always-on-top bar docked
+  to the top of a screen: meeting name, people count, note type, Start / Stop, microphone and meeting-audio icons with
+  level meters, the recording dot and elapsed time (grey "Idle" when not recording), a Notes button and the latest
+  live-transcript line (hidden when the bar is too narrow). Drag its bottom edge down for more: it snaps to a single
+  line, a medium bar (started time, speakers heard, live-preview lag, queue, note type and about six transcript lines)
+  or a full bar (about 65 % of the screen, scrolling transcript); drag up to go back. Drag the bar itself to slide it
+  along the top edge or onto another monitor. The height, screen and position are remembered across restarts (the
+  primary screen, centred, if that screen is gone). Notes opens the notes as a separate window below the bar that you
+  can move anywhere. Double-click the bar, press Escape or use its right-click menu to open the full window.
+
 ## 0.9.1
 - Supported recorders are now 0.8.6 to 0.9.1.
 - Server: **the Queue page has a History table** below the work in the queue: everything that finished in the last 7
